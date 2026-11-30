@@ -8,6 +8,8 @@
 //==============================================================================
 #include "hls_stream.h"
 
+#include <modules/dumps_webhook/dumps_webhook.h>
+
 #include <base/ovlibrary/hex.h>
 #include <config/config_manager.h>
 #include <modules/dump/dump.h>
@@ -192,6 +194,9 @@ bool HlsStream::Stop()
 {
 	logtt("TsStream(%s) has been stopped", GetName().CStr());
 
+	// Finalization needs the media and master playlists that are cleared below.
+	StopDumps();
+
 	{
 		std::lock_guard<std::shared_mutex> lock(_ts_packetizers_guard);
 		_ts_packetizers.clear();
@@ -218,8 +223,6 @@ bool HlsStream::Stop()
 		_master_playlists.clear();
 
 	}
-
-	StopDumps();
 
 	return Stream::Stop();
 }
@@ -1319,6 +1322,8 @@ void HlsStream::InitializeAllDumps()
 			dump_item->SetEnabled(true);
 
 			_dumps.emplace(dump_item->GetId(), dump_item);
+			DumpsWebhook::Notify(GetApplicationInfo(), GetName(), PublisherType::Hls,
+								 DumpsWebhook::Event::Started, dump_item);
 		}
 	}
 }
@@ -1553,6 +1558,8 @@ std::tuple<bool, ov::String> HlsStream::StartDump(const std::shared_ptr<info::Du
 		_dump_media_playlists[dump->GetId()] = std::move(seeded_playlists);
 	}
 	_dumps.emplace(dump->GetId(), dump);
+	DumpsWebhook::Notify(GetApplicationInfo(), GetName(), PublisherType::Hls,
+						 DumpsWebhook::Event::Started, dump);
 
 	return {true, ""};
 }
@@ -1570,7 +1577,10 @@ std::tuple<bool, ov::String> HlsStream::StopDump(const std::shared_ptr<info::Dum
 		}
 
 		auto finalized = FinalizeDump(it->second);
+		auto dump = it->second;
 		_dumps.erase(it);
+		DumpsWebhook::Notify(GetApplicationInfo(), GetName(), PublisherType::Hls,
+							 DumpsWebhook::Event::Stopped, dump, finalized);
 		if (finalized == false)
 		{
 			return {false, "Could not finalize dump"};
@@ -1581,7 +1591,10 @@ std::tuple<bool, ov::String> HlsStream::StopDump(const std::shared_ptr<info::Dum
 		bool finalized = true;
 		for (const auto &[id, dump] : _dumps)
 		{
-			finalized = FinalizeDump(dump) && finalized;
+			auto dump_finalized = FinalizeDump(dump);
+			DumpsWebhook::Notify(GetApplicationInfo(), GetName(), PublisherType::Hls,
+								 DumpsWebhook::Event::Stopped, dump, dump_finalized);
+			finalized = dump_finalized && finalized;
 		}
 		_dumps.clear();
 		if (finalized == false)
@@ -1598,7 +1611,10 @@ void HlsStream::StopDumps()
 	std::lock_guard<std::shared_mutex> dumper_lock(_dumps_lock);
 	for (auto &[dump_id, dump] : _dumps)
 	{
-		if (FinalizeDump(dump) == false)
+		auto finalized = FinalizeDump(dump);
+		DumpsWebhook::Notify(GetApplicationInfo(), GetName(), PublisherType::Hls,
+							 DumpsWebhook::Event::Stopped, dump, finalized);
+		if (finalized == false)
 		{
 			logte("HlsStream(%s/%s) - Failed to finalize dump '%s' while stopping.",
 				  GetApplication()->GetVHostAppName().CStr(), GetName().CStr(), dump_id.CStr());

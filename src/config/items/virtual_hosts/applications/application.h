@@ -9,6 +9,7 @@
 #pragma once
 
 #include "decodes/decodes.h"
+#include "dumps_webhook/dumps_webhook.h"
 #include "event_generator/event_generator.h"
 #include "origin.h"
 #include "output_profiles/output_profiles.h"
@@ -45,6 +46,7 @@ namespace cfg
 				pub::Publishers _publishers;
 				prst::PersistentStreams _persistent_streams;
 				trwh::TranscodeWebhook _transcode_webhook;
+				dpwh::DumpsWebhook _dumps_webhook;
 				eg::EventGenerator _event_generator;
 				subt::Subtitle _subtitle; 
 
@@ -62,6 +64,7 @@ namespace cfg
 				CFG_DECLARE_CONST_REF_GETTER_OF(GetStreamWorkerCount, _publishers.GetStreamWorkerCount())
 				CFG_DECLARE_CONST_REF_GETTER_OF(GetPersistentStreams, _persistent_streams)
 				CFG_DECLARE_CONST_REF_GETTER_OF(GetTranscodeWebhook, _transcode_webhook)
+				CFG_DECLARE_CONST_REF_GETTER_OF(GetDumpsWebhook, _dumps_webhook)
 				CFG_DECLARE_CONST_REF_GETTER_OF(GetEventGenerator, _event_generator)
 				CFG_DECLARE_CONST_REF_GETTER_OF(GetSubtitle, _subtitle)
 
@@ -98,6 +101,7 @@ namespace cfg
 					// TODO: Deprecated
 					Register<Optional>("PersistentStreams", &_persistent_streams);
 					Register<Optional>("TranscodeWebhook", &_transcode_webhook);
+					Register<Optional>("DumpsWebhook", &_dumps_webhook);
 					Register<Optional>("EventGenerator", &_event_generator);
 
 					Register<Optional>("Subtitles", &_subtitle, nullptr,

@@ -191,6 +191,24 @@ The folder to output to. In the `<OutputPath>` you can use the macros shown in t
 | `${z}`          | UTC offset (ex: +0900)         |
 | `${ISO8601}`    | Current time in ISO8601 format |
 
+### Dumps Webhook
+
+`DumpsWebhook` sends independent `started` and `stopped` notifications for HLS and LLHLS dumps, including dumps finalized during stream shutdown. Configure it under the application:
+
+```xml
+<Application>
+    <DumpsWebhook>
+        <Enable>true</Enable>
+        <ControlServerUrl>https://example.com/ome/dumps</ControlServerUrl>
+        <SecretKey>change-me</SecretKey>
+        <Timeout>3000</Timeout>
+    </DumpsWebhook>
+    ...
+</Application>
+```
+
+Requests are asynchronous and do not interrupt dumping on failure. The JSON body contains `event`, `success`, `time`, `publisher`, `virtualHost`, `application`, `stream`, and the REST API dump object. It is signed using HMAC-SHA1; the Base64 signature is sent in `X-OME-Signature`.
+
 ## Multiple Audio Track (Multilingual Audio)
 
 OvenMediaEngine supports Multiple Audio Tracks in LLHLS. When multiple audio signals are input through a Provider, the LLHLS Publisher can utilize them to provide multiple audio tracks.

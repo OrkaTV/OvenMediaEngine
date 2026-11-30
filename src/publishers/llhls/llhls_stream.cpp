@@ -8,6 +8,8 @@
 //==============================================================================
 #include "llhls_stream.h"
 
+#include <modules/dumps_webhook/dumps_webhook.h>
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -329,6 +331,8 @@ bool LLHlsStream::Start()
 			dump_item->SetEnabled(true);
 
 			_dumps.emplace(dump_item->GetId(), dump_item);
+			DumpsWebhook::Notify(GetApplicationInfo(), GetName(), PublisherType::LLHls,
+								 DumpsWebhook::Event::Started, dump_item);
 		}
 	}
 
@@ -364,8 +368,13 @@ bool LLHlsStream::Stop()
 		for (auto &it : _dumps)
 		{
 			auto dump = it.second;
-			dump->SetEnabled(false);
-			dump->CompleteDump();
+			if (dump->IsEnabled())
+			{
+				dump->SetEnabled(false);
+				auto completed = dump->CompleteDump();
+				DumpsWebhook::Notify(GetApplicationInfo(), GetName(), PublisherType::LLHls,
+									 DumpsWebhook::Event::Stopped, dump, completed);
+			}
 		}
 	}
 
@@ -2815,6 +2824,8 @@ std::tuple<bool, ov::String> LLHlsStream::StartDump(const std::shared_ptr<info::
 		// If the playlist is not ready, add it to the queue and wait for the playlist to be ready.
 		// It will work when the playlist is ready (CheckPlaylistReady()).
 		_dumps.emplace(dump_info->GetId(), dump_info);
+		DumpsWebhook::Notify(GetApplicationInfo(), GetName(), PublisherType::LLHls,
+							 DumpsWebhook::Event::Started, dump_info);
 		return {true, ""};
 	}
 	lock_playlist_ready.unlock();
@@ -2864,6 +2875,8 @@ std::tuple<bool, ov::String> LLHlsStream::StartDump(const std::shared_ptr<info::
 	}
 
 	_dumps.emplace(dump_info->GetId(), dump_info);
+	DumpsWebhook::Notify(GetApplicationInfo(), GetName(), PublisherType::LLHls,
+						 DumpsWebhook::Event::Started, dump_info);
 
 	return {true, ""};
 }
@@ -2880,8 +2893,13 @@ std::tuple<bool, ov::String> LLHlsStream::StopDump(const std::shared_ptr<info::D
 			return {false, "Could not find dump info"};
 		}
 		auto dump_item = it->second;
-		dump_item->SetEnabled(false);
-		dump_item->CompleteDump();
+		if (dump_item->IsEnabled())
+		{
+			dump_item->SetEnabled(false);
+			auto completed = dump_item->CompleteDump();
+			DumpsWebhook::Notify(GetApplicationInfo(), GetName(), PublisherType::LLHls,
+								 DumpsWebhook::Event::Stopped, dump_item, completed);
+		}
 	}
 	// All stop
 	else
@@ -2889,8 +2907,13 @@ std::tuple<bool, ov::String> LLHlsStream::StopDump(const std::shared_ptr<info::D
 		for (const auto &it : _dumps)
 		{
 			auto dump_item = it.second;
-			dump_item->SetEnabled(false);
-			dump_item->CompleteDump();
+			if (dump_item->IsEnabled())
+			{
+				dump_item->SetEnabled(false);
+				auto completed = dump_item->CompleteDump();
+				DumpsWebhook::Notify(GetApplicationInfo(), GetName(), PublisherType::LLHls,
+									 DumpsWebhook::Event::Stopped, dump_item, completed);
+			}
 		}
 	}
 

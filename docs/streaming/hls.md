@@ -298,3 +298,41 @@ The folder to output to. In the OutputPath you can use the macros shown in the t
 | $&#x7B;S&#x7D;          | Timezone                       |
 | $&#x7B;z&#x7D;          | UTC offset (ex: +0900)         |
 | $&#x7B;ISO8601&#x7D;    | Current time in ISO8601 format |
+
+### Dumps Webhook
+
+Configure `DumpsWebhook` at the application level to receive notifications when an HLS or LLHLS dump starts or stops:
+
+```xml
+<Application>
+    <DumpsWebhook>
+        <Enable>true</Enable>
+        <ControlServerUrl>https://example.com/ome/dumps</ControlServerUrl>
+        <SecretKey>change-me</SecretKey>
+        <Timeout>3000</Timeout>
+    </DumpsWebhook>
+    ...
+</Application>
+```
+
+OME sends the request asynchronously, signs the JSON body with HMAC-SHA1, and places the Base64 signature in `X-OME-Signature`. A webhook failure does not interrupt the dump.
+
+```json
+{
+  "event": "stopped",
+  "success": true,
+  "time": "2026-11-24T22:45:00.000Z",
+  "publisher": "hls",
+  "virtualHost": "default",
+  "application": "app",
+  "stream": "output",
+  "dump": {
+    "id": "recording-1",
+    "outputStreamName": "output",
+    "outputPath": "/recordings/output",
+    "enabled": false
+  }
+}
+```
+
+The `stopped` event is also sent when stream shutdown finalizes an active dump. `success` is `false` if finalization failed.
