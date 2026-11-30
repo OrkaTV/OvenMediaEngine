@@ -60,6 +60,20 @@ namespace api
 											  const std::shared_ptr<mon::StreamMetrics> &stream,
 											  const std::vector<std::shared_ptr<mon::StreamMetrics>> &output_streams);
 
+			// POST /v1/vhosts/<vhost_name>/apps/<app_name>/streams/<stream_name>:stopOutput
+			ApiResponse OnPostStopOutput(const std::shared_ptr<http::svr::HttpExchange> &client, const Json::Value &request_body,
+										const std::shared_ptr<mon::HostMetrics> &vhost,
+										const std::shared_ptr<mon::ApplicationMetrics> &app,
+										const std::shared_ptr<mon::StreamMetrics> &stream,
+										const std::vector<std::shared_ptr<mon::StreamMetrics>> &output_streams);
+
+			// POST /v1/vhosts/<vhost_name>/apps/<app_name>/streams/<stream_name>:startOutput
+			ApiResponse OnPostStartOutput(const std::shared_ptr<http::svr::HttpExchange> &client, const Json::Value &request_body,
+										 const std::shared_ptr<mon::HostMetrics> &vhost,
+										 const std::shared_ptr<mon::ApplicationMetrics> &app,
+										 const std::shared_ptr<mon::StreamMetrics> &stream,
+										 const std::vector<std::shared_ptr<mon::StreamMetrics>> &output_streams);
+
 			// POST /v1/vhosts/<vhost_name>/apps/<app_name>/streams/<stream_name>:sendEvent
 			ApiResponse OnPostSendSubtitles(const std::shared_ptr<http::svr::HttpExchange> &client, const Json::Value &request_body,
 										   const std::shared_ptr<mon::HostMetrics> &vhost,
@@ -99,25 +113,25 @@ namespace api
 			template <typename T>
 			std::shared_ptr<T> GetOutputStream(const std::shared_ptr<mon::StreamMetrics> &stream_metric, PublisherType type)
 			{
-				auto publisher = std::dynamic_pointer_cast<LLHlsPublisher>(ocst::Orchestrator::GetInstance()->GetPublisherFromType(type));
+				auto publisher = ocst::Orchestrator::GetInstance()->GetPublisherFromType(type);
 				if (publisher == nullptr)
 				{
 					return nullptr;
 				}
 
-				auto appliation = publisher->GetApplicationByName(stream_metric->GetApplicationInfo().GetVHostAppName());
-				if (appliation == nullptr)
+				auto application = publisher->GetApplicationByName(stream_metric->GetApplicationInfo().GetVHostAppName());
+				if (application == nullptr)
 				{
 					return nullptr;
 				}
 
-				auto stream = appliation->GetStream(stream_metric->GetName());
+				auto stream = application->GetStream(stream_metric->GetName());
 				if (stream == nullptr)
 				{
 					return nullptr;
 				}
 
-				return std::static_pointer_cast<T>(stream);
+				return std::dynamic_pointer_cast<T>(stream);
 			}
 
 			std::shared_ptr<ov::Data> MakeID3Data(const Json::Value &events);  // ID3v2

@@ -73,7 +73,7 @@ public:
 	ov::String MakeSegmentString(const std::shared_ptr<base::modules::Segment> &segment) const;
 	std::shared_ptr<base::modules::Segment> GetLatestSegment() const;
 
-	void SetEndList();
+	void SetEndList(bool end_list = true);
 
 	std::size_t GetSegmentCount() const;
 

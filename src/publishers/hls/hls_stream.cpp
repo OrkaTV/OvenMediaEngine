@@ -349,6 +349,11 @@ bool HlsStream::SendBufferedPackets()
 bool HlsStream::AppendMediaPacket(const std::shared_ptr<MediaPacket> &media_packet)
 {
 	std::shared_lock<std::shared_mutex> lock(_ts_packetizers_guard);
+	if (_output_paused.load(std::memory_order_acquire))
+	{
+		return true;
+	}
+
 	auto it = _track_packetizers.find(media_packet->GetTrackId());
 	if (it == _track_packetizers.end())
 	{
@@ -363,10 +368,74 @@ bool HlsStream::AppendMediaPacket(const std::shared_ptr<MediaPacket> &media_pack
 	return true;
 }
 
+bool HlsStream::CanResumeWithPacket(const std::shared_ptr<MediaPacket> &media_packet)
+{
+	std::lock_guard<std::mutex> lock(_output_resume_mutex);
+	if (_resume_video_tracks.empty())
+	{
+		return true;
+	}
+
+	if (media_packet->GetMediaType() != cmn::MediaType::Video)
+	{
+		return _resume_reference_open;
+	}
+
+	auto waiting = _resume_video_tracks.find(media_packet->GetTrackId());
+	if (waiting == _resume_video_tracks.end())
+	{
+		return _resume_reference_open;
+	}
+
+	if (_resume_reference_open == false &&
+		static_cast<int32_t>(media_packet->GetTrackId()) != _resume_reference_video_track_id)
+	{
+		return false;
+	}
+
+	if (media_packet->GetFlag() != MediaPacketFlag::Key)
+	{
+		return false;
+	}
+
+	_resume_video_tracks.erase(waiting);
+	if (static_cast<int32_t>(media_packet->GetTrackId()) == _resume_reference_video_track_id)
+	{
+		_resume_reference_open = true;
+	}
+
+	return _resume_reference_open;
+}
+
+void HlsStream::PrepareOutputResumeGate()
+{
+	std::lock_guard<std::mutex> lock(_output_resume_mutex);
+	_resume_video_tracks.clear();
+	_resume_reference_video_track_id = -1;
+
+	for (const auto &[track_id, track] : GetTracks())
+	{
+		if (track->GetMediaType() != cmn::MediaType::Video || IsSupportedCodec(track->GetCodecId()) == false)
+		{
+			continue;
+		}
+
+		if (_resume_reference_video_track_id < 0)
+		{
+			_resume_reference_video_track_id = static_cast<int32_t>(track_id);
+		}
+		_resume_video_tracks.insert(track_id);
+	}
+
+	_resume_reference_open = _resume_video_tracks.empty();
+}
+
 void HlsStream::SendVideoFrame(const std::shared_ptr<MediaPacket> &media_packet)
 {
 	// If the stream is concluded, it will not be processed.
-	if (IsConcluded() == true)
+	if (IsConcluded() == true ||
+		_output_paused.load(std::memory_order_acquire) ||
+		CanResumeWithPacket(media_packet) == false)
 	{
 		return;
 	}
@@ -388,7 +457,9 @@ void HlsStream::SendVideoFrame(const std::shared_ptr<MediaPacket> &media_packet)
 void HlsStream::SendAudioFrame(const std::shared_ptr<MediaPacket> &media_packet)
 {
 	// If the stream is concluded, it will not be processed.
-	if (IsConcluded() == true)
+	if (IsConcluded() == true ||
+		_output_paused.load(std::memory_order_acquire) ||
+		CanResumeWithPacket(media_packet) == false)
 	{
 		return;
 	}
@@ -409,6 +480,13 @@ void HlsStream::SendAudioFrame(const std::shared_ptr<MediaPacket> &media_packet)
 
 void HlsStream::SendDataFrame(const std::shared_ptr<MediaPacket> &media_packet)
 {
+	if (IsConcluded() == true ||
+		_output_paused.load(std::memory_order_acquire) ||
+		CanResumeWithPacket(media_packet) == false)
+	{
+		return;
+	}
+
 	if (GetState() == State::CREATED)
 	{
 		BufferMediaPacketUntilReadyToPlay(media_packet);
@@ -418,6 +496,12 @@ void HlsStream::SendDataFrame(const std::shared_ptr<MediaPacket> &media_packet)
 	if (_initial_media_packet_buffer.IsEmpty() == false)
 	{
 		SendBufferedPackets();
+	}
+
+	std::lock_guard<std::mutex> data_lock(_output_data_mutex);
+	if (_output_paused.load(std::memory_order_acquire))
+	{
+		return;
 	}
 
 	auto data_track = GetTrack(media_packet->GetTrackId());
@@ -508,6 +592,7 @@ void HlsStream::OnEvent(const std::shared_ptr<MediaEvent> &event)
 
 std::tuple<bool, ov::String> HlsStream::ConcludeLive()
 {
+	std::lock_guard<std::mutex> output_lock(_output_control_mutex);
 	std::unique_lock<std::shared_mutex> lock(_concluded_lock);
 	if (_concluded)
 	{
@@ -515,6 +600,10 @@ std::tuple<bool, ov::String> HlsStream::ConcludeLive()
 	}
 
 	_concluded = true;
+
+	{
+		std::lock_guard<std::mutex> barrier(_output_data_mutex);
+	}
 
 	// Flush all packagers
 	for (auto &it : _ts_packagers)
@@ -530,6 +619,93 @@ std::tuple<bool, ov::String> HlsStream::ConcludeLive()
 		playlist->SetEndList();
 	}
 
+	return {true, ""};
+}
+
+std::tuple<bool, ov::String> HlsStream::StopOutput()
+{
+	std::lock_guard<std::mutex> output_lock(_output_control_mutex);
+	if (IsConcluded())
+	{
+		return {false, "Live output is already concluded"};
+	}
+
+	if (_output_paused.exchange(true, std::memory_order_acq_rel))
+	{
+		return {false, "Output is already stopped"};
+	}
+
+	{
+		std::lock_guard<std::mutex> barrier(_output_data_mutex);
+	}
+
+	{
+		std::unique_lock<std::shared_mutex> barrier(_ts_packetizers_guard);
+	}
+
+	_initial_media_packet_buffer.Clear();
+
+	std::vector<std::shared_ptr<mpegts::Packager>> packagers;
+	{
+		std::shared_lock<std::shared_mutex> lock(_ts_packagers_guard);
+		for (const auto &[id, packager] : _ts_packagers)
+		{
+			(void)id;
+			packagers.push_back(packager);
+		}
+	}
+	for (const auto &packager : packagers)
+	{
+		packager->Flush();
+	}
+
+	std::shared_lock<std::shared_mutex> lock(_media_playlists_guard);
+	for (const auto &[variant_name, playlist] : _media_playlists)
+	{
+		(void)variant_name;
+		playlist->SetEndList();
+	}
+
+	return {true, ""};
+}
+
+std::tuple<bool, ov::String> HlsStream::StartOutput()
+{
+	std::lock_guard<std::mutex> output_lock(_output_control_mutex);
+	if (IsConcluded())
+	{
+		return {false, "Live output is already concluded"};
+	}
+
+	if (_output_paused.load(std::memory_order_acquire) == false)
+	{
+		return {false, "Output is already started"};
+	}
+
+	{
+		std::unique_lock<std::shared_mutex> barrier(_ts_packetizers_guard);
+	}
+
+	{
+		std::shared_lock<std::shared_mutex> lock(_ts_packagers_guard);
+		for (const auto &[id, packager] : _ts_packagers)
+		{
+			(void)id;
+			packager->RequestCutForDiscontinuity(packager->GetLastSampleEndTimestampMs());
+		}
+	}
+
+	{
+		std::shared_lock<std::shared_mutex> lock(_media_playlists_guard);
+		for (const auto &[variant_name, playlist] : _media_playlists)
+		{
+			(void)variant_name;
+			playlist->SetEndList(false);
+		}
+	}
+
+	PrepareOutputResumeGate();
+	_output_paused.store(false, std::memory_order_release);
 	return {true, ""};
 }
 

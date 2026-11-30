@@ -353,7 +353,7 @@ public:
 	std::shared_ptr<SegmentInfo> GetSegmentInfo(uint32_t segment_sequence) const;
 	bool GetLastSequenceNumber(int64_t &msn, int64_t &psn) const;
 
-	void SetEndList();
+	void SetEndList(bool end_list = true);
 
 	void SetWallclockOffset(int64_t offset_ms);
 	int64_t GetWallclockOffset() const;

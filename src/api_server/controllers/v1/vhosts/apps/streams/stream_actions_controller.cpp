@@ -39,6 +39,8 @@ namespace api
 			RegisterPost(R"((sendEvents))", &StreamActionsController::OnPostSendEvents);
 
 			RegisterPost(R"((concludeHlsLive))", &StreamActionsController::OnPostConcludeHlsLive);
+			RegisterPost(R"((stopOutput))", &StreamActionsController::OnPostStopOutput);
+			RegisterPost(R"((startOutput))", &StreamActionsController::OnPostStartOutput);
 
 			RegisterPost(R"((sendSubtitles))", &StreamActionsController::OnPostSendSubtitles);
 
@@ -46,6 +48,122 @@ namespace api
 			RegisterPost(R"((enableStt))", &StreamActionsController::OnPostEnableStt);
 			RegisterPost(R"((disableStt))", &StreamActionsController::OnPostDisableStt);
 			RegisterPost(R"((sttStatus))", &StreamActionsController::OnPostSttStatus);
+		}
+
+		ApiResponse StreamActionsController::OnPostStopOutput(const std::shared_ptr<http::svr::HttpExchange> &client, const Json::Value &request_body,
+															  const std::shared_ptr<mon::HostMetrics> &vhost,
+															  const std::shared_ptr<mon::ApplicationMetrics> &app,
+															  const std::shared_ptr<mon::StreamMetrics> &stream,
+															  const std::vector<std::shared_ptr<mon::StreamMetrics>> &output_streams)
+		{
+			if (request_body.isObject() == false ||
+				request_body["outputStreamName"].isString() == false ||
+				request_body["outputStreamName"].asString().empty() ||
+				(request_body.isMember("publisher") && request_body["publisher"].isString() == false))
+			{
+				throw http::HttpError(http::StatusCode::BadRequest, "outputStreamName is required and publisher must be hls or llhls");
+			}
+
+			ov::String output_stream_name = request_body["outputStreamName"].asCString();
+			auto output_stream_it = std::find_if(output_streams.begin(), output_streams.end(), [&](const auto &output_stream) {
+				return output_stream->GetName() == output_stream_name;
+			});
+			if (output_stream_it == output_streams.end())
+			{
+				throw http::HttpError(http::StatusCode::NotFound,
+									  "Could not find output stream: [%s/%s/%s]",
+									  vhost->GetName().CStr(), app->GetVHostAppName().GetAppName().CStr(), output_stream_name.CStr());
+			}
+
+			auto publisher = request_body.get("publisher", "llhls").asString();
+			std::tuple<bool, ov::String> result;
+			if (publisher == "hls")
+			{
+				auto hls_stream = GetOutputStream<HlsStream>(*output_stream_it, PublisherType::Hls);
+				if (hls_stream == nullptr)
+				{
+					throw http::HttpError(http::StatusCode::NotFound, "Could not find HLS output stream: %s", output_stream_name.CStr());
+				}
+				result = hls_stream->StopOutput();
+			}
+			else if (publisher == "llhls")
+			{
+				auto llhls_stream = GetOutputStream<LLHlsStream>(*output_stream_it, PublisherType::LLHls);
+				if (llhls_stream == nullptr)
+				{
+					throw http::HttpError(http::StatusCode::NotFound, "Could not find LLHLS output stream: %s", output_stream_name.CStr());
+				}
+				result = llhls_stream->StopOutput();
+			}
+			else
+			{
+				throw http::HttpError(http::StatusCode::BadRequest, "publisher must be hls or llhls");
+			}
+
+			if (std::get<0>(result) == false)
+			{
+				throw http::HttpError(http::StatusCode::Conflict, "Could not stop output: %s", std::get<1>(result).CStr());
+			}
+
+			return {http::StatusCode::OK};
+		}
+
+		ApiResponse StreamActionsController::OnPostStartOutput(const std::shared_ptr<http::svr::HttpExchange> &client, const Json::Value &request_body,
+															   const std::shared_ptr<mon::HostMetrics> &vhost,
+															   const std::shared_ptr<mon::ApplicationMetrics> &app,
+															   const std::shared_ptr<mon::StreamMetrics> &stream,
+															   const std::vector<std::shared_ptr<mon::StreamMetrics>> &output_streams)
+		{
+			if (request_body.isObject() == false ||
+				request_body["outputStreamName"].isString() == false ||
+				request_body["outputStreamName"].asString().empty() ||
+				(request_body.isMember("publisher") && request_body["publisher"].isString() == false))
+			{
+				throw http::HttpError(http::StatusCode::BadRequest, "outputStreamName is required and publisher must be hls or llhls");
+			}
+
+			ov::String output_stream_name = request_body["outputStreamName"].asCString();
+			auto output_stream_it = std::find_if(output_streams.begin(), output_streams.end(), [&](const auto &output_stream) {
+				return output_stream->GetName() == output_stream_name;
+			});
+			if (output_stream_it == output_streams.end())
+			{
+				throw http::HttpError(http::StatusCode::NotFound,
+									  "Could not find output stream: [%s/%s/%s]",
+									  vhost->GetName().CStr(), app->GetVHostAppName().GetAppName().CStr(), output_stream_name.CStr());
+			}
+
+			auto publisher = request_body.get("publisher", "llhls").asString();
+			std::tuple<bool, ov::String> result;
+			if (publisher == "hls")
+			{
+				auto hls_stream = GetOutputStream<HlsStream>(*output_stream_it, PublisherType::Hls);
+				if (hls_stream == nullptr)
+				{
+					throw http::HttpError(http::StatusCode::NotFound, "Could not find HLS output stream: %s", output_stream_name.CStr());
+				}
+				result = hls_stream->StartOutput();
+			}
+			else if (publisher == "llhls")
+			{
+				auto llhls_stream = GetOutputStream<LLHlsStream>(*output_stream_it, PublisherType::LLHls);
+				if (llhls_stream == nullptr)
+				{
+					throw http::HttpError(http::StatusCode::NotFound, "Could not find LLHLS output stream: %s", output_stream_name.CStr());
+				}
+				result = llhls_stream->StartOutput();
+			}
+			else
+			{
+				throw http::HttpError(http::StatusCode::BadRequest, "publisher must be hls or llhls");
+			}
+
+			if (std::get<0>(result) == false)
+			{
+				throw http::HttpError(http::StatusCode::Conflict, "Could not start output: %s", std::get<1>(result).CStr());
+			}
+
+			return {http::StatusCode::OK};
 		}
 
 		// POST /v1/vhosts/<vhost_name>/apps/<app_name>/streams/<stream_name>:hlsDumps

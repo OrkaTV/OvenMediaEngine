@@ -302,7 +302,6 @@ bool LLHlsStream::Start()
 	}
 
 	// Add packager for each track
-	std::vector<uint32_t> packaged_video_track_ids, packaged_audio_track_ids;
 	for (const auto &[id, track] : GetTracks())
 	{
 		if (IsSupportedMediaCodec(track->GetCodecId()) == true)
@@ -313,14 +312,6 @@ bool LLHlsStream::Start()
 				return false;
 			}
 
-			if (track->GetMediaType() == cmn::MediaType::Video)
-			{
-				packaged_video_track_ids.push_back(track->GetId());
-			}
-			else if (track->GetMediaType() == cmn::MediaType::Audio)
-			{
-				packaged_audio_track_ids.push_back(track->GetId());
-			}
 		}
 		else
 		{
@@ -334,10 +325,7 @@ bool LLHlsStream::Start()
 		}
 	}
 
-	int32_t reference_video_track_id = (first_video_track != nullptr) ? static_cast<int32_t>(first_video_track->GetId()) : -1;
-	_keyframe_start_aligner = std::make_shared<LLHlsKeyframeStartAligner>(reference_video_track_id, packaged_video_track_ids, packaged_audio_track_ids,
-																		   MAX_INITIAL_MEDIA_PACKET_BUFFER_SIZE,
-																		   ov::String::FormatString("LLHlsStream(%s/%s)", GetApplication()->GetVHostAppName().CStr(), GetName().CStr()));
+	ResetKeyframeStartAligner();
 
 	// Set renditions to each chunklist writer
 	{
@@ -469,6 +457,7 @@ bool LLHlsStream::Stop()
 
 std::tuple<bool, ov::String> LLHlsStream::ConcludeLive()
 {
+	std::lock_guard<std::mutex> output_lock(_output_control_mutex);
 	std::unique_lock<std::shared_mutex> lock(_concluded_lock);
 	if (_concluded)
 	{
@@ -476,6 +465,10 @@ std::tuple<bool, ov::String> LLHlsStream::ConcludeLive()
 	}
 
 	_concluded = true;
+
+	{
+		std::lock_guard<std::mutex> barrier(_output_data_mutex);
+	}
 
 	// Flush all packagers
 	for (auto &it : _packager_map)
@@ -491,6 +484,95 @@ std::tuple<bool, ov::String> LLHlsStream::ConcludeLive()
 		chunklist_writer->SetEndList();
 	}
 
+	return {true, ""};
+}
+
+std::tuple<bool, ov::String> LLHlsStream::StopOutput()
+{
+	std::lock_guard<std::mutex> output_lock(_output_control_mutex);
+	if (IsConcluded())
+	{
+		return {false, "Live output is already concluded"};
+	}
+
+	if (_output_paused.exchange(true, std::memory_order_acq_rel))
+	{
+		return {false, "Output is already stopped"};
+	}
+
+	{
+		std::lock_guard<std::mutex> barrier(_output_data_mutex);
+	}
+
+	{
+		std::unique_lock<std::shared_mutex> barrier(_packager_map_lock);
+	}
+
+	_initial_media_packet_buffer.Clear();
+
+	std::vector<std::shared_ptr<bmff::FMP4Packager>> packagers;
+	{
+		std::shared_lock<std::shared_mutex> lock(_packager_map_lock);
+		for (const auto &[track_id, packager] : _packager_map)
+		{
+			(void)track_id;
+			packagers.push_back(packager);
+		}
+	}
+	for (const auto &packager : packagers)
+	{
+		packager->Flush();
+	}
+
+	std::shared_lock<std::shared_mutex> lock(_chunklist_map_lock);
+	for (const auto &[track_id, chunklist] : _chunklist_map)
+	{
+		chunklist->SetEndList();
+		int64_t last_msn = -1, last_psn = -1;
+		chunklist->GetLastSequenceNumber(last_msn, last_psn);
+		NotifyPlaylistUpdated(track_id, last_msn, last_psn);
+	}
+
+	return {true, ""};
+}
+
+std::tuple<bool, ov::String> LLHlsStream::StartOutput()
+{
+	std::lock_guard<std::mutex> output_lock(_output_control_mutex);
+	if (IsConcluded())
+	{
+		return {false, "Live output is already concluded"};
+	}
+
+	if (_output_paused.load(std::memory_order_acquire) == false)
+	{
+		return {false, "Output is already started"};
+	}
+
+	{
+		std::unique_lock<std::shared_mutex> barrier(_packager_map_lock);
+	}
+
+	{
+		std::shared_lock<std::shared_mutex> lock(_packager_map_lock);
+		for (const auto &[track_id, packager] : _packager_map)
+		{
+			(void)track_id;
+			packager->RequestCutForDiscontinuity(packager->GetLastSampleEndTimestampMs());
+		}
+	}
+
+	{
+		std::shared_lock<std::shared_mutex> lock(_chunklist_map_lock);
+		for (const auto &[track_id, chunklist] : _chunklist_map)
+		{
+			(void)track_id;
+			chunklist->SetEndList(false);
+		}
+	}
+
+	ResetKeyframeStartAligner();
+	_output_paused.store(false, std::memory_order_release);
 	return {true, ""};
 }
 
@@ -1314,7 +1396,7 @@ bool LLHlsStream::SendBufferedPackets()
 void LLHlsStream::SendVideoFrame(const std::shared_ptr<MediaPacket> &media_packet)
 {
 	// If the stream is concluded, it will not be processed.
-	if (IsConcluded() == true)
+	if (IsConcluded() == true || _output_paused.load(std::memory_order_acquire))
 	{
 		return;
 	}
@@ -1341,7 +1423,7 @@ void LLHlsStream::SendVideoFrame(const std::shared_ptr<MediaPacket> &media_packe
 void LLHlsStream::SendAudioFrame(const std::shared_ptr<MediaPacket> &media_packet)
 {
 	// If the stream is concluded, it will not be processed.
-	if (IsConcluded() == true)
+	if (IsConcluded() == true || _output_paused.load(std::memory_order_acquire))
 	{
 		return;
 	}
@@ -1367,6 +1449,11 @@ void LLHlsStream::SendAudioFrame(const std::shared_ptr<MediaPacket> &media_packe
 
 void LLHlsStream::SendDataFrame(const std::shared_ptr<MediaPacket> &media_packet)
 {
+	if (IsConcluded() == true || _output_paused.load(std::memory_order_acquire))
+	{
+		return;
+	}
+
 	if (GetState() == State::CREATED)
 	{
 		BufferMediaPacketUntilReadyToPlay(media_packet);
@@ -1383,6 +1470,12 @@ void LLHlsStream::SendDataFrame(const std::shared_ptr<MediaPacket> &media_packet
 	if (_initial_media_packet_buffer.IsEmpty() == false)
 	{
 		SendBufferedPackets();
+	}
+
+	std::lock_guard<std::mutex> data_lock(_output_data_mutex);
+	if (_output_paused.load(std::memory_order_acquire))
+	{
+		return;
 	}
 
 	if (media_packet->GetBitstreamFormat() == cmn::BitstreamFormat::ID3v2)
@@ -1917,6 +2010,11 @@ void LLHlsStream::OnTrackChanged(int32_t track_id, const std::shared_ptr<const M
 
 bool LLHlsStream::AppendMediaPacket(const std::shared_ptr<MediaPacket> &media_packet)
 {
+	if (_output_paused.load(std::memory_order_acquire))
+	{
+		return true;
+	}
+
 	auto track = GetTrack(media_packet->GetTrackId());
 	if (track == nullptr)
 	{
@@ -1952,6 +2050,7 @@ bool LLHlsStream::AppendMediaPacket(const std::shared_ptr<MediaPacket> &media_pa
 		}
 	}
 
+	std::lock_guard<std::mutex> aligner_lock(_keyframe_start_aligner_guard);
 	if (_keyframe_start_aligner == nullptr)
 	{
 		return AppendToPackager(media_packet);
@@ -1993,16 +2092,56 @@ bool LLHlsStream::AppendMediaPacket(const std::shared_ptr<MediaPacket> &media_pa
 
 bool LLHlsStream::AppendToPackager(const std::shared_ptr<MediaPacket> &media_packet)
 {
-	auto packager = GetPackager(media_packet->GetTrackId());
-	if (packager == nullptr)
+	std::shared_lock<std::shared_mutex> lock(_packager_map_lock);
+	if (_output_paused.load(std::memory_order_acquire))
+	{
+		return true;
+	}
+
+	auto packager_it = _packager_map.find(media_packet->GetTrackId());
+	if (packager_it == _packager_map.end())
 	{
 		logtw("Could not find packager. track id: %u", media_packet->GetTrackId());
 		return false;
 	}
 
-	packager->AppendSample(media_packet);
+	packager_it->second->AppendSample(media_packet);
 
 	return true;
+}
+
+void LLHlsStream::ResetKeyframeStartAligner()
+{
+	std::lock_guard<std::mutex> aligner_lock(_keyframe_start_aligner_guard);
+	std::vector<uint32_t> video_track_ids;
+	std::vector<uint32_t> audio_track_ids;
+	for (const auto &[track_id, track] : GetTracks())
+	{
+		if (IsSupportedMediaCodec(track->GetCodecId()) == false)
+		{
+			continue;
+		}
+
+		if (track->GetMediaType() == cmn::MediaType::Video)
+		{
+			video_track_ids.push_back(track_id);
+		}
+		else if (track->GetMediaType() == cmn::MediaType::Audio)
+		{
+			audio_track_ids.push_back(track_id);
+		}
+	}
+
+	auto reference_track = GetReferenceTrack();
+	int32_t reference_video_track_id =
+		(reference_track != nullptr && reference_track->GetMediaType() == cmn::MediaType::Video)
+			? static_cast<int32_t>(reference_track->GetId())
+			: -1;
+
+	_keyframe_start_aligner = std::make_shared<LLHlsKeyframeStartAligner>(
+		reference_video_track_id, video_track_ids, audio_track_ids,
+		MAX_INITIAL_MEDIA_PACKET_BUFFER_SIZE,
+		ov::String::FormatString("LLHlsStream(%s/%s)", GetApplication()->GetVHostAppName().CStr(), GetName().CStr()));
 }
 
 double LLHlsStream::ComputeOptimalPartDuration(const std::shared_ptr<const MediaTrack> &track) const

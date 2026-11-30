@@ -74,9 +74,12 @@ void LLHlsChunklist::Release()
 	_renditions.clear();
 }
 
-void LLHlsChunklist::SetEndList()
+void LLHlsChunklist::SetEndList(bool end_list)
 {
-	_end_list = true;
+	{
+		std::lock_guard<std::shared_mutex> lock(_segments_guard);
+		_end_list = end_list;
+	}
 
 	UpdateCacheForDefaultChunklist();
 }

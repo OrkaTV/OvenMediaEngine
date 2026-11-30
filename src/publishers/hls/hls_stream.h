@@ -23,6 +23,7 @@
 #include <modules/dump/dump.h>
 #include <memory>
 #include <map>
+#include <set>
 #include <shared_mutex>
 
 // max initial media packet buffer size, for OOM protection
@@ -74,6 +75,8 @@ public:
 	// <result, error message>
 	std::tuple<bool, ov::String> StartDump(const std::shared_ptr<info::Dump> &dump_info);
 	std::tuple<bool, ov::String> StopDump(const std::shared_ptr<info::Dump> &dump_info);
+	std::tuple<bool, ov::String> StopOutput();
+	std::tuple<bool, ov::String> StartOutput();
 
 private:
 	bool Start() override;
@@ -98,6 +101,8 @@ private:
 	std::shared_ptr<HlsMasterPlaylist> GetMasterPlaylist(const ov::String &playlist_name);
 
 	bool AppendMediaPacket(const std::shared_ptr<MediaPacket> &media_packet);
+	bool CanResumeWithPacket(const std::shared_ptr<MediaPacket> &media_packet);
+	void PrepareOutputResumeGate();
 	void BufferMediaPacketUntilReadyToPlay(const std::shared_ptr<MediaPacket> &media_packet);
 	bool SendBufferedPackets();
 
@@ -153,6 +158,13 @@ private:
 	// Append #EXT-X-ENDLIST all chunklists, and no more update segment and chunklist
 	bool _concluded = false;
 	mutable std::shared_mutex _concluded_lock;
+	std::atomic<bool> _output_paused{false};
+	std::mutex _output_control_mutex;
+	std::mutex _output_data_mutex;
+	std::mutex _output_resume_mutex;
+	std::set<uint32_t> _resume_video_tracks;
+	int32_t _resume_reference_video_track_id = -1;
+	bool _resume_reference_open = true;
 
 	// Dumps map
 	std::map<ov::String, std::shared_ptr<mdl::Dump>> _dumps;

@@ -207,12 +207,17 @@ protected:
 
 	ChunklistState ReadChunklist() const
 	{
+		return ParseChunklist(ReadChunklistText());
+	}
+
+	std::string ReadChunklistText() const
+	{
 		auto [result, chunklist] = stream->GetChunklist("", kTrackId, -1, -1, false, false, false, false);
 		if (result != LLHlsStream::RequestResult::Success)
 		{
-			return {};
+			return std::string();
 		}
-		return ParseChunklist(ToString(chunklist));
+		return ToString(chunklist);
 	}
 
 	// Feeds frames until the chunklist lists a part of a segment it does not list as
@@ -261,6 +266,49 @@ static std::string NumberingName(const testing::TestParamInfo<bool> &info)
 {
 	return info.param ? "ServerTime" : "FromZero";
 }
+
+TEST_P(LLHlsSegmentTest, StopEndsPlaylistAndRestartResumesWithDiscontinuity)
+{
+	ASSERT_GE(FeedUntilSegmentInProgress(), 0);
+
+	auto [stopped, stop_error] = stream->StopOutput();
+	ASSERT_TRUE(stopped) << stop_error.CStr();
+	auto stopped_playlist = ReadChunklistText();
+	EXPECT_NE(stopped_playlist.find("#EXT-X-ENDLIST"), std::string::npos);
+
+	auto [stopped_again, duplicate_stop_error] = stream->StopOutput();
+	EXPECT_FALSE(stopped_again);
+	EXPECT_FALSE(duplicate_stop_error.IsEmpty());
+
+	for (int count = 0; count < 100; count++)
+	{
+		SendFrame();
+	}
+	EXPECT_EQ(ReadChunklistText(), stopped_playlist);
+
+	auto [started, start_error] = stream->StartOutput();
+	ASSERT_TRUE(started) << start_error.CStr();
+	EXPECT_EQ(ReadChunklistText().find("#EXT-X-ENDLIST"), std::string::npos);
+
+	auto [started_again, duplicate_start_error] = stream->StartOutput();
+	EXPECT_FALSE(started_again);
+	EXPECT_FALSE(duplicate_start_error.IsEmpty());
+
+	bool resumed_with_discontinuity = false;
+	for (int count = 0; count < kMaxFrames; count++)
+	{
+		SendFrame();
+		auto playlist = ReadChunklistText();
+		if (playlist.find("#EXT-X-DISCONTINUITY\n") != std::string::npos)
+		{
+			resumed_with_discontinuity = true;
+			break;
+		}
+	}
+	EXPECT_TRUE(resumed_with_discontinuity);
+}
+
+INSTANTIATE_TEST_SUITE_P(OutputControlNumbering, LLHlsSegmentTest, testing::Bool(), NumberingName);
 
 class LLHlsSegmentRequest : public LLHlsSegmentTest
 {

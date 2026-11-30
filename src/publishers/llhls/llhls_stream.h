@@ -95,6 +95,8 @@ public:
 	// <result, error message>
 	std::tuple<bool, ov::String> StartDump(const std::shared_ptr<info::Dump> &dump_info);
 	std::tuple<bool, ov::String> StopDump(const std::shared_ptr<info::Dump> &dump_info);
+	std::tuple<bool, ov::String> StopOutput();
+	std::tuple<bool, ov::String> StartOutput();
 	// Get dump info
 	std::shared_ptr<const mdl::Dump> GetDumpInfo(const ov::String &dump_id);
 	// Get dumps
@@ -217,6 +219,7 @@ private:
 
 	bool AppendMediaPacket(const std::shared_ptr<MediaPacket> &media_packet);
 	bool AppendToPackager(const std::shared_ptr<MediaPacket> &media_packet);
+	void ResetKeyframeStartAligner();
 
 	bool IsReadyToPlay() const;
 	bool CheckPlaylistReady();
@@ -364,6 +367,10 @@ private:
 	// Append #EXT-X-ENDLIST all chunklists, and no more update segment and chunklist
 	bool _concluded = false;
 	mutable std::shared_mutex _concluded_lock;
+	std::atomic<bool> _output_paused{false};
+	std::mutex _output_control_mutex;
+	std::mutex _output_data_mutex;
+	std::mutex _keyframe_start_aligner_guard;
 
 	// Subtitles, vtt
 	bool IsVttEnabled() const;

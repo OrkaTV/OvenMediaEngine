@@ -160,6 +160,19 @@ TEST(HlsMediaPlaylist, SnapshotMatchesTheLivePlaylistWindow)
 	EXPECT_NE(snapshot.text.IndexOf("seg_3.ts"), -1);
 }
 
+TEST(HlsMediaPlaylist, EndListCanBeClearedForOutputRestart)
+{
+	HlsMediaPlaylist playlist("video", "video.m3u8", {});
+	playlist.SetWallclockOffset(0);
+	playlist.OnSegmentCreated(MakeSegment(0, 0, 1000.0, 1, false, "avc1.640028"));
+
+	playlist.SetEndList();
+	EXPECT_NE(playlist.ToString(false).IndexOf("#EXT-X-ENDLIST"), -1);
+
+	playlist.SetEndList(false);
+	EXPECT_EQ(playlist.ToString(false).IndexOf("#EXT-X-ENDLIST"), -1);
+}
+
 // ---------------------------------------------------------------------------
 // mpegts::Packetizer - the PMT version bumps and the PSI is re-broadcast only
 // when the elementary stream type (codec) changes.
@@ -508,6 +521,41 @@ TEST(HlsPackager, PropagatedCutOnEmptyBufferProducesNoEmptySegment)
 		EXPECT_GT(segment->GetDurationMs(), 0.0);		// the empty-buffer cut must not create a 0-duration segment
 		EXPECT_FALSE(segment->IsDiscontinuityPoint());	// nor a discontinuity, since there is no prior domain
 	}
+}
+
+TEST(HlsPackager, RestartAfterFlushMarksDiscontinuity)
+{
+	mpegts::Packager::Config config;
+	config.target_duration_ms = 1000;
+	config.max_segment_count = 100;
+
+	auto packager = std::make_shared<mpegts::Packager>("variant", config);
+	auto sink = std::make_shared<CollectingPackagerSink>();
+	packager->AddSink(sink);
+	packager->OnPsi({MakeTrack(1, cmn::MediaType::Video, cmn::MediaCodecId::H264, 1)}, {});
+
+	auto ts = std::make_shared<ov::Data>();
+	uint8_t byte = 0x47;
+	ts->Append(&byte, 1);
+
+	for (int64_t second = 0; second < 3; second++)
+	{
+		packager->OnFrame(MakeVideoKeyFrame(1, second * 90000, 90000), ts);
+	}
+	packager->Flush();
+
+	packager->RequestCutForDiscontinuity(packager->GetLastSampleEndTimestampMs());
+	for (int64_t second = 10; second < 14; second++)
+	{
+		packager->OnFrame(MakeVideoKeyFrame(1, second * 90000, 90000), ts);
+	}
+
+	int discontinuity_count = 0;
+	for (const auto &segment : sink->_created)
+	{
+		discontinuity_count += segment->IsDiscontinuityPoint() ? 1 : 0;
+	}
+	EXPECT_EQ(discontinuity_count, 1);
 }
 
 TEST(HlsPackager, SecondaryTrackChangeWhileBufferingCutsAtBoundary)

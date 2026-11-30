@@ -81,9 +81,10 @@ std::shared_ptr<const MediaTrack> HlsMediaPlaylist::GetSubtitleTrack() const
 	return _subtitle_track;
 }
 
-void HlsMediaPlaylist::SetEndList()
+void HlsMediaPlaylist::SetEndList(bool end_list)
 {
-	_end_list = true;
+	std::lock_guard<std::shared_mutex> lock(_segments_mutex);
+	_end_list = end_list;
 }
 
 bool HlsMediaPlaylist::OnSegmentCreated(const std::shared_ptr<base::modules::Segment> &segment)

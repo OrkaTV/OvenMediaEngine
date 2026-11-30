@@ -102,6 +102,18 @@ TEST(LLHlsChunklist, NoDiscontinuityTagsByDefault)
 	EXPECT_NE(playlist.IndexOf("#EXT-X-MAP:URI=\"init_1_video_key_llhls.m4s\""), -1);
 }
 
+TEST(LLHlsChunklist, EndListCanBeClearedForOutputRestart)
+{
+	auto chunklist = CreateChunklist(CreateVideoTrack());
+	AppendSegment(chunklist, 0, 1, kInitialMapUri);
+
+	chunklist->SetEndList();
+	EXPECT_NE(chunklist->ToString("", false, false, false).IndexOf("#EXT-X-ENDLIST"), -1);
+
+	chunklist->SetEndList(false);
+	EXPECT_EQ(chunklist->ToString("", false, false, false).IndexOf("#EXT-X-ENDLIST"), -1);
+}
+
 TEST(LLHlsMasterPlaylist, AdvertisesClosedCaptionsWhenEnabled)
 {
 	LLHlsMasterPlaylist master;
