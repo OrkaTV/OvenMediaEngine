@@ -97,7 +97,7 @@ namespace http
 			// A variable to handle 403 Method not allowed
 			bool regex_found = false;
 
-			auto uri = ov::Url::Parse(request->GetUri());
+			const auto &uri = request->GetParsedUri();
 
 			if (uri == nullptr)
 			{
@@ -186,6 +186,14 @@ namespace http
 			if (_close_handler != nullptr)
 			{
 				_close_handler(connection, reason);
+			}
+		}
+
+		void DefaultInterceptor::OnRepeat(const std::shared_ptr<HttpConnection> &connection)
+		{
+			if (_repeat_handler != nullptr)
+			{
+				_repeat_handler(connection);
 			}
 		}
 	}  // namespace svr

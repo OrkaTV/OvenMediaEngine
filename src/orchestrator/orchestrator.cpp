@@ -234,6 +234,17 @@ namespace ocst
 		return std::nullopt;
 	}
 
+	std::shared_ptr<const info::Host> Orchestrator::GetHostInfoPtr(const ov::String &vhost_name)
+	{
+		auto vhost = GetVirtualHost(vhost_name);
+		if (vhost == nullptr)
+		{
+			return nullptr;
+		}
+
+		return std::shared_ptr<const info::Host>(vhost, &vhost->GetHostInfo());
+	}
+
 	ocst::Result Orchestrator::CreateApplication(const info::Host &host_info, const cfg::vhost::app::Application &app_config, bool is_dynamic)
 	{
 		auto vhost_name = host_info.GetName();
@@ -314,8 +325,6 @@ namespace ocst
 
 		logti("Trying to delete an application: [%s] (%u)", app_info.GetVHostAppName().CStr(), app_info.GetId());
 
-		mon::Monitoring::GetInstance()->OnApplicationDeleted(app_info);
-
 		if (vhost->DeleteApplication(app_id) == false)
 		{
 			logte("Could not delete an application: [%s]", app_info.GetVHostAppName().CStr());
@@ -348,6 +357,9 @@ namespace ocst
 				logtt("The module %p (%s) returns true", module_interface.get(), GetModuleTypeName(module_interface->GetModuleType()).CStr());
 			}
 		}
+
+		// The modules tear down the application's streams and sessions above, and monitoring needs the application until then
+		mon::Monitoring::GetInstance()->OnApplicationDeleted(app_info);
 
 		return Result::Succeeded;
 	}
@@ -1468,6 +1480,8 @@ namespace ocst
 		}
 
 		vhost->SetDynamicApplicationConfig(app_config);
+
+		logti("Dynamic application template has been registered for vhost: [%s]", host_info.GetName().CStr());
 
 		return Result::Succeeded;
 	}

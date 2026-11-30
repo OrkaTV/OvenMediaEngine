@@ -13,6 +13,8 @@
 #include <chrono>
 #include <memory>
 
+#include <base/ovlibrary/interval_gate.h>
+#include <base/ovlibrary/ovlibrary.h>
 #include <base/provider/stream.h>
 #include "../../transcoder_encoder.h"
 
@@ -30,7 +32,7 @@ public:
 
 	cmn::MediaCodecModuleId GetModuleID() const noexcept override
 	{
-		return cmn::MediaCodecModuleId::NVENC;
+		return cmn::MediaCodecModuleId::DEFAULT;
 	}
 
 	cmn::MediaType GetMediaType() const noexcept override
@@ -40,7 +42,8 @@ public:
 
 	bool IsHWAccel() const noexcept override
 	{
-		return true;
+		// Whisper inference runs on the CPU.
+		return false;
 	}
 
 	// ----- Supported formats -----
@@ -80,10 +83,19 @@ public:
 		EncoderInfo info = TranscodeEncoder::GetInfo();
 		info.properties["label"]       = _output_track_label;
 		info.properties["model"]       = _track ? _track->GetModel() : "";
-		info.properties["language"]    = _source_language;
+		{
+			// Called from the API thread while the encoder thread may update the language.
+			ov::LockGuard lock(_source_language_mutex);
+			info.properties["language"] = _source_language;
+		}
 		info.properties["translation"] = _translate ? "true" : "false";
 		return info;
 	}
+
+	// SourceLanguage as Whisper uses it: "auto", or the code of a language Whisper knows,
+	// given by code ("ko") or by name ("korean"), ignoring case and surrounding spaces.
+	// Returns "auto" with `supported` set to false for any other value.
+	static ov::String NormalizeSourceLanguage(const ov::String &language, bool *supported);
 
 private:
 	// ----- Internal helpers -----
@@ -93,7 +105,7 @@ private:
 	bool SendLangDetectionEvent(const ov::String &label, const ov::String &language);
 
 	// The per-instance whisper_state is allocated lazily when STT is enabled and
-	// released when disabled, so STT-disabled streams hold no GPU state memory.
+	// released when disabled, so STT-disabled streams hold no state memory.
 	bool AllocWhisperState();
 	void FreeWhisperState();
 
@@ -103,21 +115,45 @@ private:
 	int32_t _step_ms = 2000;
 	int32_t _length_ms = 10000;
 	int32_t _keep_ms = 1500;
+	// Number of steps per sliding-window cycle; the window is cut back to KeepMs
+	// after this many inferences.
+	int32_t _n_new_lines = 4;
+	// Longest window ThreadLoop builds, in ms (computed and validated in Configure).
+	int32_t _max_window_ms = 9500;
+	// Encoder context, sized from the longest window in Configure (ms), and the audio_ctx
+	// passed to every call (positions of 20 ms, 0 = full 30 s).
+	int32_t _context_ms = 0;
+	int32_t _audio_ctx = 0;
         // Shared model weights: owned by WhisperModelRegistry, reference-counted here.
         std::shared_ptr<whisper_context> _whisper_ctx;
         // Per-instance inference state: isolates all mutable buffers from other instances.
         // Allocated lazily on enable, released on disable (see CodecThread).
         struct whisper_state * _whisper_state = nullptr;
-        // CUDA device index resolved in InitCodec, reused for lazy state allocation.
-        int32_t _cuda_id = 0;
-        // Throttles whisper_state allocation retries after a failure (e.g. GPU OOM).
-        std::chrono::steady_clock::time_point _last_state_alloc_fail_ts;
+	// Compute device index. Whisper runs on the CPU, so this stays 0; it is kept
+	// so the registry call sites remain source-compatible.
+	int32_t _device_id = 0;
+	// Inference threads for the current window, re-read from the registry's
+	// thread budget before every inference.
+	int32_t _n_threads = 0;
+	// Set once the state's first inference has run and the registry has been
+	// told its buffers are resident (see WhisperModelRegistry::MarkStateResident).
+	bool _state_marked_resident = false;
+	// Throttles whisper_state allocation retries after a failure (e.g. OOM).
+	std::chrono::steady_clock::time_point _last_state_alloc_fail_ts;
+	// Throttle the two "this stream is struggling" warnings to once a minute.
+	ov::IntervalGate _slow_inference_warn_gate{60 * 1000};
+	ov::IntervalGate _thread_share_warn_gate{60 * 1000};
 
         int32_t _n_samples_step = 0;
         int32_t _n_samples_length = 0;
         int32_t _n_samples_keep = 0;
+        // Longest window that fits in the encoder context (audio_ctx), in samples.
+        int32_t _n_samples_context = 0;
 
 	ov::String _source_language = "auto";
+	// Guards writes of _source_language and its reads from other threads (GetInfo). The
+	// encoder thread is the only writer after Configure, so its own reads need no lock.
+	mutable ov::Mutex _source_language_mutex;
 	bool _translate = false;
 	ov::String _output_track_label;
 

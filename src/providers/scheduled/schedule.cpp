@@ -20,6 +20,32 @@
 
 namespace pvd
 {
+	const char *Schedule::LiveStartPointToString(LiveStartPoint point)
+	{
+		switch (point)
+		{
+			case LiveStartPoint::LatestKeyframe:
+				return "LatestKeyframe";
+			case LiveStartPoint::NextKeyframe:
+				return "NextKeyframe";
+		}
+
+		return "Unknown";
+	}
+
+	std::optional<Schedule::LiveStartPoint> Schedule::LiveStartPointFromString(const ov::String &value)
+	{
+		for (auto point : {LiveStartPoint::LatestKeyframe, LiveStartPoint::NextKeyframe})
+		{
+			if (value.UpperCaseString() == ov::String(LiveStartPointToString(point)).UpperCaseString())
+			{
+				return point;
+			}
+		}
+
+		return std::nullopt;
+	}
+
 	bool RemoveScheduleFile(const ov::String &file_path, bool preserve)
 	{
 		// Removed elsewhere also reaches the goal state, including losing a removal race
@@ -67,6 +93,127 @@ namespace pvd
 		}
 
 		logti("Schedule file preserved : %s -> %s", file_path.CStr(), target_path.CStr());
+		return true;
+	}
+
+	// Fade: item attribute parsing and validation
+	namespace
+	{
+		bool ParseFadeMs(const Json::Value &item_object, const char *name, int64_t &value, ov::String &error)
+		{
+			const auto &object = item_object[name];
+			if (object.isNull() == false)
+			{
+				if (object.isIntegral() == false)
+				{
+					error = ov::String::FormatString("%s must be an integer", name);
+					return false;
+				}
+
+				value = object.asInt64();
+			}
+
+			return true;
+		}
+
+		bool ParseFadeColor(const Json::Value &item_object, const char *name, ov::String &value, ov::String &error)
+		{
+			const auto &object = item_object[name];
+			if (object.isNull() == false)
+			{
+				if (object.isString() == false)
+				{
+					error = ov::String::FormatString("%s must be a string", name);
+					return false;
+				}
+
+				value = object.asString().c_str();
+			}
+
+			return true;
+		}
+
+		// "black" (default) or "white"; anything else is an error, not black.
+		bool ResolveFadeColor(Schedule::Item::Fade::Color &color, const char *name, ov::String &error)
+		{
+			auto value = color._text.Trim().LowerCaseString();
+
+			if ((value.IsEmpty() == true) || (value == "black"))
+			{
+				color._white = false;
+				return true;
+			}
+
+			if (value == "white")
+			{
+				color._white = true;
+				return true;
+			}
+
+			error = ov::String::FormatString("Failed to parse %s \"%s\", it must be \"black\" or \"white\"", name, color._text.CStr());
+			return false;
+		}
+
+		bool SetItemFade(const std::shared_ptr<Schedule::Item> &item, Schedule::Item::Fade fade, ov::String &error)
+		{
+			if ((fade._in_ms < 0) || (fade._out_ms < 0))
+			{
+				logtw("Item fade must not be negative. url: %s, fadeIn: %" PRId64 ", fadeOut: %" PRId64 ", they will be changed to 0",
+					  item->_url.CStr(), fade._in_ms, fade._out_ms);
+
+				fade._in_ms	 = (fade._in_ms < 0) ? 0 : fade._in_ms;
+				fade._out_ms = (fade._out_ms < 0) ? 0 : fade._out_ms;
+			}
+
+			if ((ResolveFadeColor(fade._in_color, "fadeInColor", error) == false) ||
+				(ResolveFadeColor(fade._out_color, "fadeOutColor", error) == false))
+			{
+				return false;
+			}
+
+			// Only a warning; the fade is kept as configured.
+			if ((item->_duration_ms_conf > 0) && (fade._in_ms > item->_duration_ms_conf - fade._out_ms))
+			{
+				logtw("Item fade is longer than its duration. url: %s, fadeIn: %" PRId64 ", fadeOut: %" PRId64 ", duration: %" PRId64,
+					  item->_url.CStr(), fade._in_ms, fade._out_ms, item->_duration_ms_conf);
+			}
+
+			item->_fade = fade;
+
+			return true;
+		}
+	}  // namespace
+
+	bool Schedule::ReadItemFadeObject(const Json::Value &item_object, Item::Fade &fade)
+	{
+		return ParseFadeMs(item_object, "fadeIn", fade._in_ms, _last_error) &&
+			   ParseFadeMs(item_object, "fadeOut", fade._out_ms, _last_error) &&
+			   ParseFadeColor(item_object, "fadeInColor", fade._in_color._text, _last_error) &&
+			   ParseFadeColor(item_object, "fadeOutColor", fade._out_color._text, _last_error);
+	}
+
+	bool Schedule::ReadItemFadeNode(const pugi::xml_node &item_node, Item::Fade &fade)
+	{
+		if (auto attribute = item_node.attribute("fadeIn"))
+		{
+			fade._in_ms = attribute.as_llong();
+		}
+
+		if (auto attribute = item_node.attribute("fadeOut"))
+		{
+			fade._out_ms = attribute.as_llong();
+		}
+
+		if (auto attribute = item_node.attribute("fadeInColor"))
+		{
+			fade._in_color._text = attribute.as_string();
+		}
+
+		if (auto attribute = item_node.attribute("fadeOutColor"))
+		{
+			fade._out_color._text = attribute.as_string();
+		}
+
 		return true;
 	}
 
@@ -167,6 +314,9 @@ namespace pvd
 			return nullptr;
 		}
 
+		// Called again on the same program when playback recovers to the current time
+		_current_item_index = 0;
+
 		auto now = std::chrono::system_clock::now();
 		auto time_elapsed_ms_from_scheduled = std::chrono::duration_cast<std::chrono::milliseconds>(now - _scheduled_time).count();
 		int64_t position_ms = time_elapsed_ms_from_scheduled;
@@ -177,6 +327,12 @@ namespace pvd
 			if (position_ms < 1000)
 			{
 				position_ms = 0;
+			}
+			else if (_repeat == false && position_ms >= _total_item_duration_ms)
+			{
+				// All items have already played
+				_off_air = true;
+				return nullptr;
 			}
 			else
 			{
@@ -387,6 +543,12 @@ namespace pvd
 			audio_track = audio_track_object.asBool();
 		}
 
+		if (video_track == false && audio_track == false)
+		{
+			_last_error = "videoTrack and audioTrack cannot both be false";
+			return false;
+		}
+
 		_stream = MakeStream(name, bypass_transcoder, video_track, audio_track);
 
 		// audioMap
@@ -489,6 +651,35 @@ namespace pvd
 			}
 
 			_stream._max_fallback_duration_ms = max_fallback_duration_ms_object.asInt64();
+		}
+
+		// live_start_point
+		auto live_start_point_object = stream_object["liveStartPoint"];
+		if (live_start_point_object.isNull() == false)
+		{
+			auto live_start_point = live_start_point_object.isString()
+										? LiveStartPointFromString(live_start_point_object.asString().c_str())
+										: std::nullopt;
+			if (live_start_point.has_value() == false)
+			{
+				_last_error = "liveStartPoint must be LatestKeyframe or NextKeyframe";
+				return false;
+			}
+
+			_stream._live_start_point = live_start_point.value();
+		}
+
+		// stall_tolerance_duration_ms
+		auto stall_tolerance_duration_ms_object = stream_object["stallToleranceDurationMs"];
+		if (stall_tolerance_duration_ms_object.isNull() == false)
+		{
+			if (stall_tolerance_duration_ms_object.isIntegral() == false)
+			{
+				_last_error = "stallToleranceDurationMs must be an integer";
+				return false;
+			}
+
+			_stream._stall_tolerance_duration_ms = stall_tolerance_duration_ms_object.asInt64();
 		}
 
 		return true;
@@ -710,6 +901,14 @@ namespace pvd
 				return false;
 			}
 
+			// Fade
+			Item::Fade fade;
+			if ((ReadItemFadeObject(item_object, fade) == false) ||
+				(SetItemFade(item, fade, _last_error) == false))
+			{
+				return false;
+			}
+
 			items.push_back(item);
 		}
 
@@ -739,7 +938,11 @@ namespace pvd
 
 		if (ReadStreamNode(schedule_node) == false)
 		{
-			_last_error = "Failed to read Stream node";
+			// Keep the reason the stream node gave, if any
+			if (_last_error.IsEmpty())
+			{
+				_last_error = "Failed to read Stream node";
+			}
 			return false;
 		}
 
@@ -802,6 +1005,12 @@ namespace pvd
 			audio_track = audio_track_node.text().as_bool();
 		}
 
+		if (video_track == false && audio_track == false)
+		{
+			_last_error = "VideoTrack and AudioTrack cannot both be false";
+			return false;
+		}
+
 		_stream = MakeStream(name, bypass_transcoder, video_track, audio_track);
 
 		// Optional
@@ -859,6 +1068,27 @@ namespace pvd
 		if (max_fallback_duration_ms_node)
 		{
 			_stream._max_fallback_duration_ms = max_fallback_duration_ms_node.text().as_llong();
+		}
+
+		// live_start_point
+		auto live_start_point_node = stream_node.child("LiveStartPoint");
+		if (live_start_point_node)
+		{
+			auto live_start_point = LiveStartPointFromString(ov::String(live_start_point_node.text().as_string()).Trim());
+			if (live_start_point.has_value() == false)
+			{
+				_last_error = "LiveStartPoint must be LatestKeyframe or NextKeyframe";
+				return false;
+			}
+
+			_stream._live_start_point = live_start_point.value();
+		}
+
+		// stall_tolerance_duration_ms
+		auto stall_tolerance_duration_ms_node = stream_node.child("StallToleranceDurationMs");
+		if (stall_tolerance_duration_ms_node)
+		{
+			_stream._stall_tolerance_duration_ms = stall_tolerance_duration_ms_node.text().as_llong();
 		}
 
 		return true;
@@ -1000,6 +1230,14 @@ namespace pvd
 
 			auto item = MakeItem(url, start_time_ms_conf, duration_ms_conf, fallback_on_err, forward_data);
 			if (item == nullptr)
+			{
+				return false;
+			}
+
+			// Fade
+			Item::Fade fade;
+			if ((ReadItemFadeNode(item_node, fade) == false) ||
+				(SetItemFade(item, fade, _last_error) == false))
 			{
 				return false;
 			}
@@ -1225,6 +1463,12 @@ namespace pvd
 		// MaxFallbackDurationMs
 		stream_node.append_child("MaxFallbackDurationMs").text().set(_stream._max_fallback_duration_ms);
 
+		// LiveStartPoint
+		stream_node.append_child("LiveStartPoint").text().set(LiveStartPointToString(_stream._live_start_point));
+
+		// StallToleranceDurationMs
+		stream_node.append_child("StallToleranceDurationMs").text().set(_stream._stall_tolerance_duration_ms);
+
 		// FallbackProgram
 		if (_fallback_program != nullptr)
 		{
@@ -1269,6 +1513,29 @@ namespace pvd
 			item_node.append_attribute("start").set_value(item->_start_time_ms_conf);
 			item_node.append_attribute("duration").set_value(item->_duration_ms_conf);
 			item_node.append_attribute("forwardData").set_value(item->_forward_data);
+
+			// Fade
+			const auto &fade = item->_fade;
+
+			if (fade._in_ms > 0)
+			{
+				item_node.append_attribute("fadeIn").set_value(fade._in_ms);
+			}
+
+			if (fade._out_ms > 0)
+			{
+				item_node.append_attribute("fadeOut").set_value(fade._out_ms);
+			}
+
+			if (fade._in_color._text.IsEmpty() == false)
+			{
+				item_node.append_attribute("fadeInColor").set_value(fade._in_color._text.CStr());
+			}
+
+			if (fade._out_color._text.IsEmpty() == false)
+			{
+				item_node.append_attribute("fadeOutColor").set_value(fade._out_color._text.CStr());
+			}
 		}
 
 		return true;
@@ -1298,6 +1565,12 @@ namespace pvd
 
 		// max_fallback_duration_ms
 		stream_object["maxFallbackDurationMs"] = _stream._max_fallback_duration_ms;
+
+		// live_start_point
+		stream_object["liveStartPoint"] = LiveStartPointToString(_stream._live_start_point);
+
+		// stall_tolerance_duration_ms
+		stream_object["stallToleranceDurationMs"] = _stream._stall_tolerance_duration_ms;
 
 		root_object["stream"] = stream_object;
 
@@ -1351,6 +1624,29 @@ namespace pvd
 			item_object["start"] = item->_start_time_ms_conf;
 			item_object["duration"] = item->_duration_ms_conf;
 			item_object["forwardData"] = item->_forward_data;
+
+			// Fade
+			const auto &fade = item->_fade;
+
+			if (fade._in_ms > 0)
+			{
+				item_object["fadeIn"] = fade._in_ms;
+			}
+
+			if (fade._out_ms > 0)
+			{
+				item_object["fadeOut"] = fade._out_ms;
+			}
+
+			if (fade._in_color._text.IsEmpty() == false)
+			{
+				item_object["fadeInColor"] = fade._in_color._text.CStr();
+			}
+
+			if (fade._out_color._text.IsEmpty() == false)
+			{
+				item_object["fadeOutColor"] = fade._out_color._text.CStr();
+			}
 
 			item_parent_object.append(item_object);
 		}

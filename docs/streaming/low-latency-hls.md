@@ -8,7 +8,7 @@ Apple supports Low-Latency HLS (LLHLS), which enables low-latency video streamin
 
 LLHLS is an extension of HLS, so legacy HLS players can play LLHLS streams. However, the legacy HLS player plays the stream without using the low-latency function.
 
-<table><thead><tr><th width="290">Title</th><th>Descriptions</th></tr></thead><tbody><tr><td>Container</td><td>fMP4 (Audio, Video)</td></tr><tr><td>Security</td><td>TLS (HTTPS)</td></tr><tr><td>Transport</td><td>HTTP/1.1, HTTP/2</td></tr><tr><td>Codec</td><td>H.264, H.265, AV1, AAC</td></tr><tr><td>Default URL Pattern</td><td>`http[s]://{OvenMediaEngine Host}[:{LLHLS Port}]/{App Name}/{Stream Name}/master.m3u8`</td></tr></tbody></table>
+<table><thead><tr><th width="290">Title</th><th>Descriptions</th></tr></thead><tbody><tr><td>Container</td><td>fMP4 (Audio, Video)</td></tr><tr><td>Security</td><td>TLS (HTTPS)</td></tr><tr><td>Transport</td><td>HTTP/1.1, HTTP/2</td></tr><tr><td>Codec</td><td>H.264, H.265, AV1, AAC</td></tr><tr><td>Default URL Pattern</td><td>`http[s]://{OvenMediaEngine Host}[:{LLHLS Port}]/{App Name}/{Stream Name}/llhls.m3u8`</td></tr></tbody></table>
 
 ## Configuration
 
@@ -108,13 +108,25 @@ If your input stream is already h.264/aac, you can use the input stream as is li
 
 When you create a stream, as shown above, you can play LLHLS with the following URL:
 
-> `http[s]://{OvenMediaEngine Host}[:{LLHLS Port}]/{App Name}/{Stream Name}/master.m3u8`
+> `http[s]://{OvenMediaEngine Host}[:{LLHLS Port}]/{App Name}/{Stream Name}/llhls.m3u8`
 
-If you use the default configuration, you can start streaming with the following URL:
+The `Server.xml` shipped with OvenMediaEngine declares a playlist with the file name `master` in the `OutputProfile` of the `app` application.
+With the shipped `Server.xml`, you can also start streaming with the following URL:
 
 `http://{OvenMediaEngine Host}:3333/app/{Stream Name}/master.m3u8`
 
 We have prepared a test player that you can quickly see if OvenMediaEngine is working. Please refer to the [Test Player](../quick-start/test-player.md) for more information.
+
+### Playback Sessions
+
+An LLHLS player sends many HTTP requests, often over several connections at once. OvenMediaEngine groups them into one playback session per player: the master playlist response carries a `session` value in every chunklist and segment URL below it, and every request that carries that value belongs to the same session. A session is counted as one viewer in the statistics and in the REST API. Every master playlist request starts a new session, so a player that loads the stream again gets a new session and its earlier one ends as described below.
+
+A session ends when every connection from the player has been closed for about 3 seconds, or when the player has made no request for about a minute. A short network glitch inside that time keeps the session as it is. Pausing alone usually does not end a session, because most players keep their connections and go on loading while paused.
+
+What happens after a session ends depends on whether access control is enabled for the application:
+
+* With [SignedPolicy](../access-control/signedpolicy.md) or [AdmissionWebhooks](../access-control/admission-webhooks.md), the player must request the master playlist again to play. Chunklist and segment requests that still carry the ended session are rejected with `401 Unauthorized`. Most players do not go back to the master playlist on their own, so a player whose connections were all closed for longer than that, for example after a network outage, stays stopped until your player page loads the stream again. Starting again goes through access control as a new request.
+* Without access control, the chunklist and segment URLs the player already has start a new session, so playback continues after a break of any length while the stream exists.
 
 ## Live Rewind
 

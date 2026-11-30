@@ -275,6 +275,17 @@ namespace ffmpeg
 			return 0LL;
 		}
 
+		// The input's whole duration, or -1 when the input does not say.
+		static inline int64_t GetDurationMs(const AVFormatContext *context)
+		{
+			if ((context == nullptr) || (context->duration == AV_NOPTS_VALUE))
+			{
+				return -1;
+			}
+
+			return ::av_rescale(context->duration, 1000, AV_TIME_BASE);
+		}
+
 		static std::shared_ptr<MediaPacket> ToMediaPacket(AVPacket* src, cmn::MediaType media_type, cmn::BitstreamFormat format, cmn::PacketType packet_type)
 		{
 			auto packet_buffer = std::make_shared<MediaPacket>(
@@ -563,46 +574,6 @@ namespace ffmpeg
 			}
 
 			return default_format;
-		}
-
-		static bool IsSupportCodec(ov::String format, cmn::MediaCodecId codec_id)
-		{
-			if (format == "mp4")
-			{
-				if (codec_id == cmn::MediaCodecId::H264 ||
-					codec_id == cmn::MediaCodecId::H265 ||
-					codec_id == cmn::MediaCodecId::Aac ||
-					codec_id == cmn::MediaCodecId::Mp3)
-				{
-					return true;
-				}
-			}
-			else if (format == "mpegts")
-			{
-				if (codec_id == cmn::MediaCodecId::H264 ||
-					codec_id == cmn::MediaCodecId::H265 ||
-					codec_id == cmn::MediaCodecId::Vp8 ||
-					codec_id == cmn::MediaCodecId::Vp9 ||
-					codec_id == cmn::MediaCodecId::Aac ||
-					codec_id == cmn::MediaCodecId::Mp2 ||
-					codec_id == cmn::MediaCodecId::Mp3 ||
-					codec_id == cmn::MediaCodecId::Opus)
-				{
-					return true;
-				}
-			}
-			else if (format == "webm")
-			{
-				if (
-					codec_id == cmn::MediaCodecId::Vp8 ||
-					codec_id == cmn::MediaCodecId::Vp9 ||
-					codec_id == cmn::MediaCodecId::Opus)
-				{
-					return true;
-				}
-			}
-
-			return false;
 		}
 
 	};

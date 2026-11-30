@@ -100,6 +100,7 @@ bool MediaTrack::Update(const MediaTrack &media_track)
 	_skip_frames_conf = media_track._skip_frames_conf.load();
 	_keyframe_decode_only = media_track._keyframe_decode_only.load();
 	_lookahead_conf = media_track._lookahead_conf.load();
+	_scale_mode_conf = media_track._scale_mode_conf.load();
 	_extra_encoder_options = media_track._extra_encoder_options;
 	SetOverlays(media_track.GetOverlays());
 
@@ -165,9 +166,12 @@ bool MediaTrack::HasSameContent(const MediaTrack &other) const
 	}
 	else if (GetMediaType() == MediaType::Audio)
 	{
+		// Two layouts this build has no name for both read `LayoutUnknown`,
+		// so the raw value is the only thing that tells them apart.
 		if (GetSample().GetFormat() != other.GetSample().GetFormat() ||
 			GetSample().GetRateNum() != other.GetSample().GetRateNum() ||
 			GetChannel().GetLayout() != other.GetChannel().GetLayout() ||
+			GetChannel().GetUnmappedLayout() != other.GetChannel().GetUnmappedLayout() ||
 			GetAudioSamplesPerFrame() != other.GetAudioSamplesPerFrame())
 		{
 			return false;
@@ -434,6 +438,39 @@ ov::String MediaTrack::GetCodecsParameter() const
 			return "mp4a.ad";
 		}
 
+		case cmn::MediaCodecId::Mp3:
+		case cmn::MediaCodecId::Mp2:
+		{
+			// The sample rate tells MPEG-1 from MPEG-2, the MPEG-2.5 rates belong to neither
+			bool is_mpeg1 = false;
+
+			switch (GetSampleRate())
+			{
+				case 32000:
+				case 44100:
+				case 48000:
+					is_mpeg1 = true;
+					break;
+
+				case 16000:
+				case 22050:
+				case 24000:
+					break;
+
+				default:
+					return "";
+			}
+
+			// MP3 is MPEG-4 audio object type 34 (Layer III). Mp2 is MPEG-TS audio of any layer,
+			// so it is named by the object type indication of its MPEG version instead
+			if (GetCodecId() == cmn::MediaCodecId::Mp3)
+			{
+				return "mp4a.40.34";
+			}
+
+			return is_mpeg1 ? "mp4a.6B" : "mp4a.69";
+		}
+
 		case cmn::MediaCodecId::Vp8:
 		{
 			return "vp8";
@@ -487,6 +524,12 @@ ov::String MediaTrack::GetInfoString() const
 				cmn::GetKeyFrameIntervalTypeToString(GetKeyFrameIntervalTypeByConfig()),
 				GetSkipFramesByConfig(),
 				GetBFrames());
+
+			// Only output tracks set it; stretch is the default
+			if (GetScaleModeByConfig() != cmn::VideoScaleMode::Stretch)
+			{
+				out_str.AppendFormat("ScaleMode(%s) ", cmn::GetVideoScaleModeString(GetScaleModeByConfig()));
+			}
 			break;
 
 		case MediaType::Audio:

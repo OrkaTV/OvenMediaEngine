@@ -115,6 +115,7 @@ TEST(HlsMasterPlaylist, AdvertisesClosedCaptionsWhenEnabled)
 
 	HlsMediaPlaylist::HlsMediaPlaylistConfig media_config;
 	auto media = std::make_shared<HlsMediaPlaylist>("video", "video.m3u8", media_config);
+	media->SetWallclockOffset(0);
 	auto track = MakeTrack(1, cmn::MediaType::Video, cmn::MediaCodecId::H264, 1);
 	track->SetResolution(1920, 1080);
 	track->SetFrameRateByConfig(30.0);

@@ -52,6 +52,17 @@ private:
 	bool OnDeletePublisherApplication(const std::shared_ptr<pub::Application> &application) override;
 	std::shared_ptr<LLHlsHttpInterceptor> CreateInterceptor();
 
+	// Sends the closing request on a worker, since nothing waits for its answer
+	void PostCloseAdmissionWebhooks(const std::shared_ptr<const ac::RequestInfo> &request_info);
+	// Takes out the sessions that share this connection but have not used it for as long as an idle connection is kept
+	void ReleaseSessionsIdleOn(const std::shared_ptr<http::svr::HttpConnection> &connection);
+	// Closes the session once it has stayed without a connection for the grace period
+	void CloseSessionAfterGrace(const std::shared_ptr<LLHlsSession> &session, uint64_t idle_since, const std::shared_ptr<const ov::Socket> &last_socket);
+	void CloseSessionIfIdleSince(const std::shared_ptr<LLHlsSession> &session, uint64_t idle_since, const std::shared_ptr<const ov::Socket> &last_socket);
+
+	// A session is closed and taken out of its stream as one step, so a URL cannot re-create it in between
+	std::mutex _session_lifecycle_mutex;
+
 	std::mutex _http_server_list_mutex;
 	std::vector<std::shared_ptr<http::svr::HttpServer>> _http_server_list;
 	std::vector<std::shared_ptr<http::svr::HttpsServer>> _https_server_list;

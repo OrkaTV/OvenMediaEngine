@@ -102,6 +102,47 @@ std::shared_ptr<LLHlsSession> LLHlsStream::GetSessionFromPool()
 	return std::static_pointer_cast<LLHlsSession>(session);
 }
 
+bool LLHlsStream::RegisterSession(const std::shared_ptr<LLHlsSession> &session)
+{
+	if (AddSession(session) == false)
+	{
+		return false;
+	}
+
+	std::lock_guard<std::shared_mutex> lock(_session_ids_by_value_lock);
+	_session_ids_by_value[session->GetSessionValue()] = session->GetId();
+
+	return true;
+}
+
+bool LLHlsStream::UnregisterSession(const std::shared_ptr<LLHlsSession> &session)
+{
+	{
+		std::lock_guard<std::shared_mutex> lock(_session_ids_by_value_lock);
+		_session_ids_by_value.erase(session->GetSessionValue());
+	}
+
+	return RemoveSession(session->GetId());
+}
+
+std::shared_ptr<LLHlsSession> LLHlsStream::GetSessionByValue(const ov::String &session_value)
+{
+	session_id_t session_id = 0;
+
+	{
+		std::shared_lock<std::shared_mutex> lock(_session_ids_by_value_lock);
+		auto item = _session_ids_by_value.find(session_value);
+		if (item == _session_ids_by_value.end())
+		{
+			return nullptr;
+		}
+
+		session_id = item->second;
+	}
+
+	return std::static_pointer_cast<LLHlsSession>(GetSession(session_id));
+}
+
 
 std::shared_ptr<const pub::Stream::DefaultPlaylistInfo> LLHlsStream::GetDefaultPlaylistInfo() const
 {
@@ -235,7 +276,33 @@ bool LLHlsStream::Start()
 	}
 	_reference_track_id = first_video_track ? first_video_track->GetId() : first_audio_track ? first_audio_track->GetId() : -1;
 
+	if (llhls_config.IsServerTimeBasedSegmentNumbering() == true)
+	{
+		// Decided once so every track starts from the same number, from the time PDT
+		// is anchored to. A stream prepared before its first packet has no published
+		// time yet, so the current time stands in.
+		auto start_time = GetInputStreamPublishedTime();
+		if (start_time.time_since_epoch().count() == 0)
+		{
+			start_time = std::chrono::system_clock::now();
+		}
+
+		int64_t numbering_duration_us = static_cast<int64_t>(_storage_config.segment_duration_ms) * 1000;
+		if (llhls_config.IsMaxDurationEnabled() == true && first_video_track != nullptr)
+		{
+			bmff::SegmentBoundaryPolicy::Config numbering_config;
+			numbering_config.segment_duration_ms = _storage_config.segment_duration_ms;
+			numbering_config.keyframe_interval_ms = first_video_track->GetPreciseKeyframeIntervalDurationMs();
+			numbering_duration_us = bmff::SegmentBoundaryPolicy::GetTargetDurationUs(numbering_config);
+		}
+
+		_initial_segment_number =
+			std::chrono::duration_cast<std::chrono::microseconds>(start_time.time_since_epoch()).count() /
+			static_cast<double>(numbering_duration_us);
+	}
+
 	// Add packager for each track
+	std::vector<uint32_t> packaged_video_track_ids, packaged_audio_track_ids;
 	for (const auto &[id, track] : GetTracks())
 	{
 		if (IsSupportedMediaCodec(track->GetCodecId()) == true)
@@ -244,6 +311,15 @@ bool LLHlsStream::Start()
 			{
 				logte("LLHlsStream(%s/%s) - Failed to add packager for track(%u)", GetApplication()->GetVHostAppName().CStr(), GetName().CStr(), track->GetId());
 				return false;
+			}
+
+			if (track->GetMediaType() == cmn::MediaType::Video)
+			{
+				packaged_video_track_ids.push_back(track->GetId());
+			}
+			else if (track->GetMediaType() == cmn::MediaType::Audio)
+			{
+				packaged_audio_track_ids.push_back(track->GetId());
 			}
 		}
 		else
@@ -257,6 +333,11 @@ bool LLHlsStream::Start()
 			continue;
 		}
 	}
+
+	int32_t reference_video_track_id = (first_video_track != nullptr) ? static_cast<int32_t>(first_video_track->GetId()) : -1;
+	_keyframe_start_aligner = std::make_shared<LLHlsKeyframeStartAligner>(reference_video_track_id, packaged_video_track_ids, packaged_audio_track_ids,
+																		   MAX_INITIAL_MEDIA_PACKET_BUFFER_SIZE,
+																		   ov::String::FormatString("LLHlsStream(%s/%s)", GetApplication()->GetVHostAppName().CStr(), GetName().CStr()));
 
 	// Set renditions to each chunklist writer
 	{
@@ -376,6 +457,11 @@ bool LLHlsStream::Stop()
 									 DumpsWebhook::Event::Stopped, dump, completed);
 			}
 		}
+	}
+
+	{
+		std::lock_guard<std::shared_mutex> lock(_session_ids_by_value_lock);
+		_session_ids_by_value.clear();
 	}
 
 	return Stream::Stop();
@@ -703,7 +789,23 @@ std::shared_ptr<LLHlsMasterPlaylist> LLHlsStream::CreateMasterPlaylist(const std
 		{
 			video_index_hint = 0;
 		}
-		auto video_track = GetFirstTrackByVariant(rendition->GetVideoVariantName());
+
+		// A confirmed track id picks the video track and the master playlist entry it maps to;
+		// otherwise the group's first track and the index hint do, as before
+		bool video_id_unconfirmed = false;
+		auto video_track		  = GetRenditionTrack(*rendition, cmn::MediaType::Video, &video_id_unconfirmed);
+		if (video_track != nullptr)
+		{
+			video_index_hint = video_track->GetGroupIndex();
+		}
+		else
+		{
+			if (video_id_unconfirmed)
+			{
+				logtw("LLHlsStream(%s/%s) - The video track id of the rendition %s in %s did not match a track; falling back to the index hint", GetApplication()->GetVHostAppName().CStr(), GetName().CStr(), rendition->GetName().CStr(), playlist->GetFileName().CStr());
+			}
+			video_track = GetFirstTrackByVariant(rendition->GetVideoVariantName());
+		}
 
 		// LLHLS Audio does not use audio_index_hint because it has multilingual support
 		auto audio_track = GetFirstTrackByVariant(rendition->GetAudioVariantName());
@@ -1115,7 +1217,13 @@ std::tuple<LLHlsStream::RequestResult, std::shared_ptr<ov::Data>> LLHlsStream::G
 		return {RequestResult::NotFound, nullptr};
 	}
 
-	return {RequestResult::Success, segment->GetData()};
+	auto data = segment->GetData();
+	if (data == nullptr)
+	{
+		return {RequestResult::NotFound, nullptr};
+	}
+
+	return {RequestResult::Success, data};
 }
 
 std::tuple<LLHlsStream::RequestResult, std::shared_ptr<ov::Data>> LLHlsStream::GetPartial(const int32_t &track_id, const int64_t &segment_number, const int64_t &partial_number) const
@@ -1844,11 +1952,51 @@ bool LLHlsStream::AppendMediaPacket(const std::shared_ptr<MediaPacket> &media_pa
 		}
 	}
 
-	// Get Packager
-	auto packager = GetPackager(track->GetId());
+	if (_keyframe_start_aligner == nullptr)
+	{
+		return AppendToPackager(media_packet);
+	}
+
+	int64_t dts_us = static_cast<int64_t>(static_cast<double>(media_packet->GetDts()) * 1000000.0 * track->GetTimeBase().GetExpr());
+	if (_first_packet_timestamp_ms.has_value() == false)
+	{
+		_first_packet_timestamp_ms = static_cast<double>(dts_us) / 1000.0;
+	}
+
+	bool appended = true;
+	size_t stale_packet_count = 0;
+	for (const auto &packet : _keyframe_start_aligner->Push(media_packet, dts_us))
+	{
+		// Held audio may predate a track change applied while it waited
+		if (IsStalePacket(packet))
+		{
+			stale_packet_count++;
+			continue;
+		}
+
+		appended = AppendToPackager(packet) && appended;
+	}
+
+	if (stale_packet_count > 0)
+	{
+		logti("%s Dropped %zu held packets of an older track version", GetName().CStr(), stale_packet_count);
+	}
+
+	if (_keyframe_start_aligner->IsAligned())
+	{
+		// Every track has started; later packets go straight to the packagers
+		_keyframe_start_aligner.reset();
+	}
+
+	return appended;
+}
+
+bool LLHlsStream::AppendToPackager(const std::shared_ptr<MediaPacket> &media_packet)
+{
+	auto packager = GetPackager(media_packet->GetTrackId());
 	if (packager == nullptr)
 	{
-		logtw("Could not find packager. track id: %d", track->GetId());
+		logtw("Could not find packager. track id: %u", media_packet->GetTrackId());
 		return false;
 	}
 
@@ -1934,7 +2082,7 @@ bool LLHlsStream::AddPackager(const std::shared_ptr<const MediaTrack> &media_tra
 	}
 
 	// The boundary policy decides where each segment of this track ends and
-	// what it is named. Server-time based numbering starts from the wall clock.
+	// what it is named
 	auto llhls_config = GetApplication()->GetConfig().GetPublishers().GetLLHlsPublisher();
 	bool server_time_based_segment_numbering = llhls_config.IsServerTimeBasedSegmentNumbering();
 
@@ -1953,25 +2101,17 @@ bool LLHlsStream::AddPackager(const std::shared_ptr<const MediaTrack> &media_tra
 			? duration_reference_track->GetPreciseKeyframeIntervalDurationMs()
 			: ((media_track->GetMediaType() == cmn::MediaType::Video) ? media_track->GetKeyframeIntervalDurationMs() : 0.0);
 	policy_config.log_context = ov::String::FormatString("LLHLS stream (%s) / track (%u)", tag.CStr(), media_track->GetId());
-	if (server_time_based_segment_numbering == true)
-	{
-		const int64_t numbering_duration_us = policy_config.enable_max_duration
-												 ? bmff::SegmentBoundaryPolicy::GetTargetDurationUs(policy_config)
-												 : static_cast<int64_t>(_storage_config.segment_duration_ms) * 1000;
-		policy_config.initial_segment_number =
-			std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count() /
-			static_cast<double>(numbering_duration_us);
-	}
+	policy_config.initial_segment_number = _initial_segment_number;
 
 	std::shared_ptr<bmff::SegmentBoundaryPolicy> boundary_policy;
 
 	auto reference_track = (GetSegmentationMode() == LLHlsSegmentationMode::Synced) ? GetReferenceTrack() : nullptr;
 	if (reference_track != nullptr)
 	{
-		// The reference aims a segment duration apart from where its first
-		// segment started, on its own frame cadence; the realized cuts land on
-		// its keyframes and every other track follows them. Created on the
-		// first track, whichever it is.
+		// The reference aims each segment a segment duration past its own
+		// start, on its own frame cadence; the realized cuts land on its
+		// keyframes and every other track follows them. Created on the first
+		// track, whichever it is.
 		if (_reference_boundary_policy == nullptr)
 		{
 			if (server_time_based_segment_numbering == true)
@@ -2146,6 +2286,27 @@ std::shared_ptr<webvtt::Packager> LLHlsStream::GetVttPackager(const int32_t &tra
 	}
 
 	return it->second;
+}
+
+bool LLHlsStream::MakeVttSegment(const std::shared_ptr<webvtt::Packager> &vtt_packager, const int32_t &vtt_track_id, const int32_t &reference_track_id, const int64_t &segment_number, const std::shared_ptr<base::modules::Segment> &segment)
+{
+	auto start_timestamp_ms = (static_cast<double>(segment->GetStartTimestamp()) / GetTrack(reference_track_id)->GetTimeBase().GetTimescale()) * 1000.0;
+	if (vtt_packager->MakeSegment(segment_number, start_timestamp_ms, segment->GetDurationMs()) == false)
+	{
+		logte("Failed to make segment for VTT track_id = %d, segment_number = %" PRId64, vtt_track_id, segment_number);
+		return false;
+	}
+
+	if (segment->HasMarker() == true)
+	{
+		auto vtt_segment = vtt_packager->GetSegment(segment_number);
+		if (vtt_segment != nullptr)
+		{
+			vtt_segment->SetMarkers(segment->GetMarkers());
+		}
+	}
+
+	return true;
 }
 
 std::map<int32_t, std::shared_ptr<webvtt::Packager>> LLHlsStream::GetVttPackagers() const
@@ -2529,7 +2690,11 @@ void LLHlsStream::OnMediaChunkUpdated(const int32_t &track_id, const uint32_t &s
 
 		auto first_chunk_timestamp_ms = (static_cast<double>(partial_segment->GetStartTimestamp()) / GetTrack(track_id)->GetTimeBase().GetTimescale()) * 1000.0;
 
-		_wallclock_offset_ms = std::chrono::duration_cast<std::chrono::milliseconds>(GetInputStreamPublishedTime().time_since_epoch()).count() - first_chunk_timestamp_ms;
+		// The published time pairs with the first packet received; the first chunk
+		// starts later when the start alignment dropped the packets before a keyframe
+		auto anchor_timestamp_ms = _first_packet_timestamp_ms.value_or(first_chunk_timestamp_ms);
+
+		_wallclock_offset_ms = std::chrono::duration_cast<std::chrono::milliseconds>(GetInputStreamPublishedTime().time_since_epoch()).count() - anchor_timestamp_ms;
 
 		for (const auto &[track_id, chunklist] : _chunklist_map)
 		{
@@ -2649,24 +2814,9 @@ void LLHlsStream::OnMediaChunkUpdated(const int32_t &track_id, const uint32_t &s
 				continue;
 			}
 
-			if (last_chunk == true)
+			if (last_chunk == true && MakeVttSegment(vtt_packager, vtt_track_id, track_id, segment_number, segment) == false)
 			{
-				// Make segment
-				auto vtt_segment_start_timestamp = (static_cast<double>(segment->GetStartTimestamp()) / GetTrack(track_id)->GetTimeBase().GetTimescale()) * 1000.0;
-				if (vtt_packager->MakeSegment(segment_number, vtt_segment_start_timestamp, segment->GetDurationMs()) == false)
-				{
-					logte("Failed to make segment for VTT track_id = %d, segment_number = %d", vtt_track_id, segment_number);
-					continue;
-				}
-
-				if (segment->HasMarker() == true)
-				{
-					auto vtt_segment = vtt_packager->GetSegment(segment_number);
-					if (vtt_segment != nullptr)
-					{
-						vtt_segment->SetMarkers(segment->GetMarkers());
-					}
-				}
+				continue;
 			}
 			
 			// Update chunklist
@@ -2694,6 +2844,15 @@ void LLHlsStream::OnMediaSegmentDeleted(const int32_t &track_id, const uint32_t 
 
 	if (IsVttEnabled() && track_id == _reference_track_id)
 	{
+		// Subtitle segments stay servable as long as the reference track's segments
+		std::optional<uint32_t> vtt_segment_number_to_delete;
+		_vtt_retained_segment_numbers.push_back(segment_number);
+		if (_vtt_retained_segment_numbers.size() > bmff::FMP4Storage::kSegmentRetentionCount)
+		{
+			vtt_segment_number_to_delete = _vtt_retained_segment_numbers.front();
+			_vtt_retained_segment_numbers.pop_front();
+		}
+
 		std::shared_lock<std::shared_mutex> vtt_packagers_lock(_vtt_packagers_lock);
 		// If this is a VTT reference track, we need to delete a chunklist for vtt chunklists as well
 		for (const auto &it : _vtt_packagers)
@@ -2708,7 +2867,10 @@ void LLHlsStream::OnMediaSegmentDeleted(const int32_t &track_id, const uint32_t 
 			}
 
 			vtt_playlist->RemoveSegmentInfo(segment_number);
-			vtt_packager->DeleteSegment(segment_number);
+			if (vtt_segment_number_to_delete.has_value() == true)
+			{
+				vtt_packager->DeleteSegment(vtt_segment_number_to_delete.value());
+			}
 		}
 	}
 
@@ -2739,10 +2901,10 @@ void LLHlsStream::OnMediaSegmentCompleted(const int32_t &track_id, const uint32_
 	// boundary it differs from the completed segment's map and is hinted as TYPE=MAP
 	ov::String next_partial_map_uri;
 	std::optional<uint32_t> next_partial_track_version;
-	auto storage = GetFmp4Storage(track_id);
-	if (storage != nullptr)
+	auto fmp4_storage = GetFmp4Storage(track_id);
+	if (fmp4_storage != nullptr)
 	{
-		auto last_segment = storage->GetLastSegment();
+		auto last_segment = fmp4_storage->GetLastSegment();
 		if (last_segment != nullptr)
 		{
 			next_partial_track_version = last_segment->GetTrackVersion();
@@ -2750,9 +2912,36 @@ void LLHlsStream::OnMediaSegmentCompleted(const int32_t &track_id, const uint32_
 		}
 	}
 
-	// Subtitle chunklists are not mirrored here; a configuration change of the VTT
+	// The markers settled on the completed segment; a segment that closed on
+	// what was already stored never passed them through a chunk update
+	std::vector<std::shared_ptr<Marker>> markers;
+	std::shared_ptr<base::modules::Segment> completed_segment;
+	auto storage = GetStorage(track_id);
+	if (storage != nullptr)
+	{
+		completed_segment = storage->GetSegment(segment_number);
+		if (completed_segment != nullptr && completed_segment->HasMarker() == true)
+		{
+			markers = completed_segment->GetMarkers();
+		}
+	}
+
+	// A subtitle chunklist gets no map here; a configuration change of the VTT
 	// reference track is not supported yet
-	playlist->CompleteSegmentInfo(segment_number, GetNextPartialSegmentName(track_id, segment_number, 0, true), next_partial_map_uri, next_partial_track_version);
+	playlist->CompleteSegmentInfo(segment_number, GetNextPartialSegmentName(track_id, segment_number, 0, true), next_partial_map_uri, next_partial_track_version, markers);
+
+	// The subtitle segments mirror the reference's: a completion without a last
+	// chunk closes them here, as the last chunk would have
+	if (completed_segment != nullptr && IsVttEnabled() == true && track_id == _reference_track_id)
+	{
+		for (const auto &[vtt_track_id, vtt_packager] : GetVttPackagers())
+		{
+			if (MakeVttSegment(vtt_packager, vtt_track_id, track_id, segment_number, completed_segment) == true)
+			{
+				OnMediaSegmentCompleted(vtt_track_id, segment_number);
+			}
+		}
+	}
 
 	int64_t last_msn = -1, last_psn = -1;
 	playlist->GetLastSequenceNumber(last_msn, last_psn);
@@ -2848,14 +3037,21 @@ std::tuple<bool, ov::String> LLHlsStream::StartDump(const std::shared_ptr<info::
 			return {false, "Could not dump init segment"};
 		}
 
-		// Dump from min_segment_number to last segment
 		auto storage = it.second;
 		if (storage == nullptr)
 		{
 			continue;
 		}
 
-		auto last_segment_number = storage->GetLastSegmentNumber();
+		auto last_segment = storage->GetLastSegment();
+		if (last_segment == nullptr)
+		{
+			continue;
+		}
+
+		// Dump from min_segment_number to the last completed segment; the one in progress is
+		// dumped by DumpSegmentOfAllItems when it completes
+		auto last_segment_number = last_segment->GetNumber() - (last_segment->IsCompleted() ? 0 : 1);
 		for (int64_t segment_number = min_segment_number; segment_number <= last_segment_number; segment_number++)
 		{
 			if (DumpSegment(dump_info, track_id, segment_number) == false)

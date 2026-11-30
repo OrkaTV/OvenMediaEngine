@@ -1,6 +1,7 @@
 #include "h264_parser.h"
 
 #include "h264_decoder_configuration_record.h"
+#include "h264_sei.h"
 
 #define OV_LOG_TAG "H264Parser"
 
@@ -117,6 +118,72 @@ bool H264Parser::CheckAnnexBKeyframe(const uint8_t *bitstream, size_t length)
 	return false;
 }
 
+bool H264Parser::CheckAnnexBRecoveryPoint(const uint8_t *bitstream, size_t length)
+{
+	for (const auto &index : FindNaluIndexes(bitstream, length))
+	{
+		if (IsRecoveryPointSei(bitstream + index._payload_offset, index._payload_size) == true)
+		{
+			return true;
+		}
+	}
+
+	return false;
+}
+
+bool H264Parser::IsRecoveryPointSei(const uint8_t *nalu, size_t length)
+{
+	if (nalu == nullptr)
+	{
+		return false;
+	}
+
+	// Skips emulation prevention bytes in place
+	NalUnitBitstreamParser parser(nalu, length);
+
+	H264NalUnitHeader header;
+	if ((ParseNalUnitHeader(parser, header) == false) || (header.GetNalUnitType() != H264NalUnitType::Sei))
+	{
+		return false;
+	}
+
+	// sei_message() (7.3.2.3.1): payloadType and payloadSize are 0xFF runs plus a last byte.
+	// The loop ends where the data does.
+	uint8_t byte = 0;
+	while (true)
+	{
+		uint32_t payload_type = 0;
+		do
+		{
+			if (parser.ReadU8(byte) == false)
+			{
+				return false;
+			}
+			payload_type += byte;
+		} while (byte == 0xFF);
+
+		if (payload_type == static_cast<uint32_t>(H264SEI::PayloadType::RECOVERY_POINT))
+		{
+			return true;
+		}
+
+		uint32_t payload_size = 0;
+		do
+		{
+			if (parser.ReadU8(byte) == false)
+			{
+				return false;
+			}
+			payload_size += byte;
+		} while (byte == 0xFF);
+
+		if ((payload_size > parser.BytesRemained()) || (parser.Skip(payload_size * 8) == false))
+		{
+			return false;
+		}
+	}
+}
+
 bool H264Parser::ParseNalUnitHeader(const uint8_t *nalu, size_t length, H264NalUnitHeader &header)
 {
 	if (length < H264_NAL_UNIT_HEADER_SIZE)
@@ -212,8 +279,10 @@ bool H264Parser::ParseSPS(const uint8_t *nalu, size_t length, H264SPS &sps)
 		return false;
 	}
 
+	// ITU-T H.264 7.3.2.1.1
 	if (sps._profile == 44 || sps._profile == 83 || sps._profile == 86 || sps._profile == 100 ||
-		sps._profile == 110 || sps._profile == 118 || sps._profile == 122 || sps._profile == 244 || sps._profile == 128)
+		sps._profile == 110 || sps._profile == 118 || sps._profile == 122 || sps._profile == 244 || sps._profile == 128 ||
+		sps._profile == 138 || sps._profile == 139 || sps._profile == 134 || sps._profile == 135)
 	{
 		if (!parser.ReadUEV(sps._chroma_format_idc))
 		{
@@ -228,15 +297,17 @@ bool H264Parser::ParseSPS(const uint8_t *nalu, size_t length, H264SPS &sps)
 			}
 		}
 
+		// bit_depth_luma_minus8 and bit_depth_chroma_minus8 are in the range of 0 to 6 (ITU-T H.264 7.4.2.1.1)
 		uint32_t luma_bit_depth;
-		if (!parser.ReadUEV(luma_bit_depth))
+		if (!parser.ReadUEV(luma_bit_depth) || (luma_bit_depth > 6))
 		{
 			return false;
 		}
 		luma_bit_depth += 8;
+		sps._bit_depth_luma = static_cast<uint8_t>(luma_bit_depth);
 
 		uint32_t chroma_bit_depth;
-		if (!parser.ReadUEV(chroma_bit_depth))
+		if (!parser.ReadUEV(chroma_bit_depth) || (chroma_bit_depth > 6))
 		{
 			return false;
 		}

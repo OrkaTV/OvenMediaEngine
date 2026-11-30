@@ -27,6 +27,10 @@
 
 class RtcStream final : public pub::Stream, public RtpPacketizerInterface
 {
+	// Unit-test access (see rtc_session_test.cpp and rtc_stream_test.cpp)
+	friend class RtcSessionNackTest;
+	friend class RtcStreamStopTest;
+
 public:
 	static std::shared_ptr<RtcStream> Create(const std::shared_ptr<pub::Application> application,
 											 const info::Stream &info,
@@ -82,6 +86,8 @@ private:
 	bool PushToPacer(const std::shared_ptr<MediaPacket> &media_packet,
 					 std::chrono::steady_clock::time_point arrival_time);
 	void BufferMediaPacketUntilReadyToPlay(const std::shared_ptr<MediaPacket> &media_packet);
+	// Sends the packets buffered before the start, or drops them when no session exists
+	void FlushInitialMediaPackets();
 	bool SendBufferedPackets();
 	void PacketizeVideoFrame(const std::shared_ptr<MediaPacket> &media_packet);
 	void PacketizeAudioFrame(const std::shared_ptr<MediaPacket> &media_packet);

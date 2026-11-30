@@ -293,11 +293,8 @@ bool RtcStream::Start()
 
 bool RtcStream::Stop()
 {
-	if (GetState() != State::STARTED)
-	{
-		return false;
-	}
-
+	// The pacers and the packetizers are released in every state,
+	// since the packetizers a failed `Start()` created hold this stream
 	if (_pacer_scheduler)
 	{
 		_pacer_scheduler->Stop();
@@ -310,6 +307,11 @@ bool RtcStream::Stop()
 
 	std::lock_guard<std::shared_mutex> lock(_packetizers_lock);
 	_packetizers.clear();
+
+	if (GetState() != State::STARTED)
+	{
+		return false;
+	}
 
 	return Stream::Stop();
 }
@@ -352,16 +354,18 @@ std::shared_ptr<const RtcPlaylist> RtcStream::GetRtcPlaylist(const ov::String &f
 
 std::shared_ptr<const RtcMasterPlaylist> RtcStream::GetRtcMasterPlaylist(const ov::String &file_name)
 {
-	if (file_name.IsEmpty())
+	// An empty file name means the default playlist, which does not exist when CreateDefaultPlaylist is off
+	const auto &playlist_name = file_name.IsEmpty() ? _default_playlist_name : file_name;
+	if (playlist_name.IsEmpty())
 	{
-		return GetRtcMasterPlaylist(_default_playlist_name);
+		return nullptr;
 	}
 
 	std::shared_ptr<const RtcMasterPlaylist> rtc_master_playlist;
 
 	//lock
 	std::shared_lock<std::shared_mutex> lock(_rtc_master_playlist_map_lock);
-	auto it = _rtc_master_playlist_map.find(file_name);
+	auto it = _rtc_master_playlist_map.find(playlist_name);
 	if (it != _rtc_master_playlist_map.end())
 	{
 		rtc_master_playlist = it->second;
@@ -370,7 +374,7 @@ std::shared_ptr<const RtcMasterPlaylist> RtcStream::GetRtcMasterPlaylist(const o
 
 	if (rtc_master_playlist == nullptr)
 	{
-		rtc_master_playlist = CreateRtcMasterPlaylist(file_name);
+		rtc_master_playlist = CreateRtcMasterPlaylist(playlist_name);
 		if (rtc_master_playlist == nullptr)
 		{
 			return nullptr;
@@ -378,7 +382,7 @@ std::shared_ptr<const RtcMasterPlaylist> RtcStream::GetRtcMasterPlaylist(const o
 
 		// lock
 		std::lock_guard<std::shared_mutex> lock(_rtc_master_playlist_map_lock);
-		_rtc_master_playlist_map[file_name] = rtc_master_playlist;
+		_rtc_master_playlist_map[playlist_name] = rtc_master_playlist;
 	}
 
 	return rtc_master_playlist;
@@ -405,14 +409,31 @@ std::shared_ptr<RtcMasterPlaylist> RtcStream::CreateRtcMasterPlaylist(const ov::
 			video_index_hint = 0;
 		}
 
+		// -1 still means "group 0" here,
+		// so an audio side without a track id (the -1 case) stays an index reference
 		auto audio_index_hint = rendition->GetAudioIndexHint();
 		if (audio_index_hint < 0)
 		{
 			audio_index_hint = 0;
 		}
 
-		auto video_track = GetTrackByVariant(rendition->GetVideoVariantName(), video_index_hint);
-		auto audio_track = GetTrackByVariant(rendition->GetAudioVariantName(), audio_index_hint);
+		// A confirmed track id picks the track; otherwise the index hint does, as before
+		bool video_id_unconfirmed = false;
+		bool audio_id_unconfirmed = false;
+		auto video_track		  = GetRenditionTrack(*rendition, cmn::MediaType::Video, &video_id_unconfirmed);
+		auto audio_track		  = GetRenditionTrack(*rendition, cmn::MediaType::Audio, &audio_id_unconfirmed);
+		if (video_id_unconfirmed || audio_id_unconfirmed)
+		{
+			logtw("RtcStream(%s/%s) - The track id of the rendition(%s) in the %s playlist did not match a track; falling back to the index hint", GetApplication()->GetVHostAppName().CStr(), GetName().CStr(), rendition->GetName().CStr(), playlist->GetFileName().CStr());
+		}
+		if (video_track == nullptr)
+		{
+			video_track = GetTrackByVariant(rendition->GetVideoVariantName(), video_index_hint);
+		}
+		if (audio_track == nullptr)
+		{
+			audio_track = GetTrackByVariant(rendition->GetAudioVariantName(), audio_index_hint);
+		}
 
 		if (video_track == nullptr && audio_track == nullptr)
 		{
@@ -757,10 +778,7 @@ void RtcStream::SendVideoFrame(const std::shared_ptr<MediaPacket> &media_packet)
 		return;
 	}
 
-	if (_initial_media_packet_buffer.IsEmpty() == false)
-	{
-		SendBufferedPackets();
-	}
+	FlushInitialMediaPackets();
 
 	if (_pacer_enabled && PushToPacer(media_packet, arrival_time))
 	{
@@ -782,10 +800,7 @@ void RtcStream::SendAudioFrame(const std::shared_ptr<MediaPacket> &media_packet)
 		return;
 	}
 
-	if (_initial_media_packet_buffer.IsEmpty() == false)
-	{
-		SendBufferedPackets();
-	}
+	FlushInitialMediaPackets();
 
 	if (_pacer_enabled && PushToPacer(media_packet, arrival_time))
 	{
@@ -821,6 +836,24 @@ void RtcStream::BufferMediaPacketUntilReadyToPlay(const std::shared_ptr<MediaPac
 	_initial_media_packet_buffer.Enqueue(media_packet);
 }
 
+void RtcStream::FlushInitialMediaPackets()
+{
+	if (_initial_media_packet_buffer.IsEmpty())
+	{
+		return;
+	}
+
+	if (GetSessionCount() > 0)
+	{
+		SendBufferedPackets();
+	}
+	else
+	{
+		// Out of date for a session that joins later
+		_initial_media_packet_buffer.Clear();
+	}
+}
+
 bool RtcStream::SendBufferedPackets()
 {
 	while (_initial_media_packet_buffer.IsEmpty() == false)
@@ -852,6 +885,12 @@ bool RtcStream::SendBufferedPackets()
 
 void RtcStream::PacketizeVideoFrame(const std::shared_ptr<MediaPacket> &media_packet)
 {
+	// Checked after the pacer, so the pacer keeps its timing while no session exists
+	if (GetSessionCount() == 0)
+	{
+		return;
+	}
+
 	auto media_track = GetTrack(media_packet->GetTrackId());
 	if (media_track == nullptr)
 	{
@@ -890,7 +929,11 @@ void RtcStream::PacketizeVideoFrame(const std::shared_ptr<MediaPacket> &media_pa
 
 	auto frame_type	   = (media_packet->GetFlag() == MediaPacketFlag::Key) ? FrameType::VideoFrameKey : FrameType::VideoFrameDelta;
 	// video timescale is always 90000hz in WebRTC
-	auto timestamp	   = ((double)media_packet->GetPts() * media_track->GetTimeBase().GetExpr() * 90000);
+	// Go through int64_t before narrowing: a double -> uint32_t conversion past
+	// 2^32 (13.26 h of stream time at 90 kHz) is undefined, and on aarch64 it
+	// saturates at 0xFFFFFFFF, freezing every frame's RTP timestamp. int64_t ->
+	// uint32_t wraps modulo 2^32, which is what RTP timestamps are meant to do.
+	auto timestamp	   = static_cast<int64_t>((double)media_packet->GetPts() * media_track->GetTimeBase().GetExpr() * 90000);
 	auto ntp_timestamp = ov::Converter::SecondsToNtpTs((double)media_packet->GetPts() * media_track->GetTimeBase().GetExpr());
 	auto data		   = media_packet->GetData();
 	auto fragmentation = media_packet->GetFragHeader();
@@ -906,6 +949,12 @@ void RtcStream::PacketizeVideoFrame(const std::shared_ptr<MediaPacket> &media_pa
 
 void RtcStream::PacketizeAudioFrame(const std::shared_ptr<MediaPacket> &media_packet)
 {
+	// Checked after the pacer, so the pacer keeps its timing while no session exists
+	if (GetSessionCount() == 0)
+	{
+		return;
+	}
+
 	auto media_track = GetTrack(media_packet->GetTrackId());
 	if (media_track == nullptr)
 	{

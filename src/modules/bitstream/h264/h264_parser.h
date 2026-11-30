@@ -58,6 +58,10 @@ public:
 	{
 		return _codec_level;
 	}
+	uint8_t GetBitDepthLuma() const
+	{
+		return _bit_depth_luma;
+	}
 	unsigned int GetFps() const
 	{
 		return _fps;
@@ -144,6 +148,8 @@ private:
 	unsigned int _fps = 0;
 	unsigned int _id = 0;
     uint32_t _chroma_format_idc = 1;
+	// Inferred as 8 when the profile does not code it (ITU-T H.264 7.4.2.1.1)
+	uint8_t _bit_depth_luma = 8;
 	unsigned int _max_nr_of_reference_frames = 0;
 	uint8_t _aspect_ratio_idc = 0;
 	ASPECT_RATIO _aspect_ratio = {0, 0};
@@ -257,6 +263,11 @@ public:
 	// returns -1 if there is no start code in the buffer
 	static int FindAnnexBStartCode(const uint8_t *bitstream, size_t length, size_t &code_size);
 	static bool CheckAnnexBKeyframe(const uint8_t *bitstream, size_t length);
+	// Whether any SEI NAL in the Annex B access unit carries a recovery point.
+	static bool CheckAnnexBRecoveryPoint(const uint8_t *bitstream, size_t length);
+	// Whether an SEI NAL carries a recovery point, where decoding can start without an IDR.
+	// nalu includes the NAL header.
+	static bool IsRecoveryPointSei(const uint8_t *nalu, size_t length);
 	static bool ParseNalUnitHeader(const uint8_t *nalu, size_t length, H264NalUnitHeader &header);
 	
     // SPS Parsers

@@ -52,7 +52,7 @@ namespace http
 			// Get Websocket Session
 			std::shared_ptr<ws::WebSocketSession> GetWebSocketSession() const;
 
-			// Get ID
+			// Unique for the process lifetime, unlike the socket fd that the kernel reuses right after close
 			uint32_t GetId() const;
 
 			// Get interceptor, return cached interceptor
@@ -72,6 +72,7 @@ namespace http
 			std::any GetUserData() const;
 
 			void AddUserData(const ov::String &key, std::any user_data);
+			void RemoveUserData(const ov::String &key);
 			const std::any *GetUserData(const ov::String &key) const;
 			// Get user datas
 			const std::map<ov::String, std::any>& GetUserDataMap() const;
@@ -91,6 +92,8 @@ namespace http
 			void InitializeHttp2Connection();
 
 			void CheckTimeout();
+
+			uint32_t _id = 0;
 
 			// User Data
 			std::any _user_data;
@@ -126,6 +129,7 @@ namespace http
 			///////////////////////
 			// For Websocket
 			///////////////////////
+			// Accessed only with std::atomic_load/std::atomic_store, since GetWebSocketSession() is called from other threads
 			std::shared_ptr<ws::WebSocketSession> _websocket_session = nullptr;
 			// Websocket Frame
 			std::shared_ptr<prot::ws::Frame> _websocket_frame = nullptr;

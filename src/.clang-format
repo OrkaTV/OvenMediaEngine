@@ -8,9 +8,9 @@ BasedOnStyle: Google
 ColumnLimit: 0
 
 # The number of columns to use for indentation.
-# 
+#
 # IndentWidth: 3
-# 
+#
 # void f() {
 #    someFunction();
 #    if (true, false) {
@@ -29,9 +29,9 @@ BreakStringLiterals: false
 TabWidth: '4'
 
 # The way to use tab characters in the resulting file.
-# 
+#
 # Possible values:
-# 
+#
 #     UT_Never (in configuration: Never) Never use tab.
 #     UT_ForIndentation (in configuration: ForIndentation) Use tabs only for indentation.
 #     UT_ForContinuationAndIndentation (in configuration: ForContinuationAndIndentation) Use tabs only for line continuation and indentation.
@@ -39,18 +39,18 @@ TabWidth: '4'
 UseTab: Always
 
 # Style of aligning consecutive assignments.
-# 
+#
 # Consecutive will result in formattings like:
-# 
+#
 # int a            = 1;
 # int somelongname = 2;
 # double c         = 3;
 # Nested configuration flags:
-# 
+#
 # Alignment options.
-# 
+#
 # They can also be read as a whole for compatibility. The choices are:
-# 
+#
 #     None
 #     Consecutive
 #     AcrossEmptyLines
@@ -58,10 +58,35 @@ UseTab: Always
 #     AcrossEmptyLinesAndComments
 AlignConsecutiveAssignments: AcrossEmptyLinesAndComments
 
+# Style of aligning consecutive short case labels. Only applies if `AllowShortCaseExpressionOnASingleLine` or `AllowShortCaseLabelsOnASingleLine` is true.
+#
+# Nested configuration flags:
+#
+# Alignment options.
+#
+#     bool Enabled            Whether aligning is enabled.
+#     bool AcrossEmptyLines   Whether to align across empty lines.
+#     bool AcrossComments     Whether to align across comments.
+#     bool AlignCaseArrows    Whether to align the case arrows when aligning short case expressions.
+#     bool AlignCaseColons    Whether aligned case labels are aligned on the colon, or on the tokens
+#                             after the colon.
+#
+#     AlignCaseColons: false          vs.     AlignCaseColons: true
+#     switch (level) {                        switch (level) {
+#     case log::info:    return 0;            case log::info   : return 0;
+#     case log::warning: return 1;            case log::warning: return 1;
+#     default:           return 2;            default          : return 2;
+#     }                                       }
+AlignConsecutiveShortCaseStatements:
+  Enabled: true
+  AcrossEmptyLines: false
+  AcrossComments: true
+  AlignCaseColons: false
+
 # Options for aligning backslashes in escaped newlines.
-# 
+#
 # Possible values:
-# 
+#
 #     ENAS_DontAlign (in configuration: DontAlign) Don’t align escaped newlines.
 #         #define A \
 #           int aaaa; \
@@ -81,10 +106,22 @@ AlignConsecutiveAssignments: AcrossEmptyLinesAndComments
 #           int dddddddddd;
 AlignEscapedNewlines: Left
 
+# If true, short case labels will be contracted to a single line.
+#
+# true:                                   false:
+# switch (a) {                    vs.     switch (a) {
+# case 1: x = 1; break;                   case 1:
+# case 2: return;                           x = 1;
+# }                                         break;
+#                                         case 2:
+#                                           return;
+#                                         }
+AllowShortCaseLabelsOnASingleLine: 'true'
+
 # Dependent on the value, int f() { return 0; } can be put on a single line.
-# 
+#
 # Possible values:
-# 
+#
 #     SFS_None (in configuration: None) Never merge functions into a single line.
 #     
 #     SFS_InlineOnly (in configuration: InlineOnly) Only merge functions defined inside a class. Same as “inline”, except it does not implies “empty”: i.e. top level empty functions are not merged either.
@@ -120,9 +157,9 @@ AlignEscapedNewlines: Left
 AllowShortFunctionsOnASingleLine: Empty
 
 # If true, if (a) return; can be put on a single line.
-# 
+#
 # Possible values:
-# 
+#
 #     SIS_Never (in configuration: Never) Never put short ifs on the same line.
 #         if (a)
 #           return ;
@@ -146,9 +183,9 @@ AllowShortIfStatementsOnASingleLine: 'false'
 AllowShortLoopsOnASingleLine: 'false'
 
 # The preprocessor directive indenting style to use.
-# 
+#
 # Possible values:
-# 
+#
 #     PPDIS_None (in configuration: None) Does not indent any directives.
 #         #if FOO
 #         #if BAR
@@ -174,7 +211,7 @@ IndentPPDirectives: AfterHash
 # The brace breaking style to use.
 #
 # Possible values:
-# 
+#
 #     BS_Attach (in configuration: Attach) Always attach braces to surrounding context.
 #         try {
 #           foo();
@@ -310,9 +347,9 @@ BraceWrapping:
   SplitEmptyNamespace : true
 
 # The indentation used for namespaces.
-# 
+#
 # Possible values:
-# 
+#
 #     NI_None (in configuration: None) Don’t indent in namespaces.
 #         namespace out {
 #         int i;
@@ -339,9 +376,9 @@ BraceWrapping:
 NamespaceIndentation: All
 
 # Pointer and reference alignment style.
-# 
+#
 # Possible values:
-# 
+#
 #     PAS_Left (in configuration: Left) Align pointer to the left.
 #         int* a;
 #
@@ -353,11 +390,11 @@ NamespaceIndentation: All
 PointerAlignment: Right
 
 # If true, clang-format will attempt to re-flow comments.
-# 
+#
 # false:
 # // veryVeryVeryVeryVeryVeryVeryVeryVeryVeryVeryLongComment with plenty of information
 # /* second veryVeryVeryVeryVeryVeryVeryVeryVeryVeryVeryLongComment with plenty of information */
-# 
+#
 # true:
 # // veryVeryVeryVeryVeryVeryVeryVeryVeryVeryVeryLongComment with plenty of
 # // information

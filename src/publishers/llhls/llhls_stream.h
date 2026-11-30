@@ -8,6 +8,7 @@
 //==============================================================================
 #pragma once
 
+#include <deque>
 #include <mutex>
 #include <optional>
 
@@ -25,6 +26,7 @@
 #include "modules/containers/webvtt/webvtt_packager.h"
 #include "llhls_master_playlist.h"
 #include "llhls_chunklist.h"
+#include "llhls_keyframe_start_aligner.h"
 
 // max initial media packet buffer size, for OOM protection
 #define MAX_INITIAL_MEDIA_PACKET_BUFFER_SIZE		10000
@@ -104,6 +106,12 @@ public:
 
 	/// Origin Mode Session Management
 	std::shared_ptr<LLHlsSession> GetSessionFromPool();
+
+	// A player's session is found by the whole session value it carries, so a number alone
+	// never leads to another player's session
+	bool RegisterSession(const std::shared_ptr<LLHlsSession> &session);
+	bool UnregisterSession(const std::shared_ptr<LLHlsSession> &session);
+	std::shared_ptr<LLHlsSession> GetSessionByValue(const ov::String &session_value);
 
 private:
 	bool Start() override;
@@ -208,6 +216,7 @@ private:
 	ov::String GetNextPartialSegmentName(const int32_t &track_id, const int64_t &segment_number, const int64_t &partial_number, bool last_chunk) const;
 
 	bool AppendMediaPacket(const std::shared_ptr<MediaPacket> &media_packet);
+	bool AppendToPackager(const std::shared_ptr<MediaPacket> &media_packet);
 
 	bool IsReadyToPlay() const;
 	bool CheckPlaylistReady();
@@ -242,6 +251,8 @@ private:
 	// Config
 	bmff::FMP4Packager::Config _packager_config;
 	bmff::FMP4Storage::Config _storage_config;
+	// Where the segment numbering of every track starts
+	int64_t _initial_segment_number = 0;
 
 	// Track ID : Storage
 	std::map<int32_t, std::shared_ptr<base::modules::SegmentStorage>> _storage_map;
@@ -285,6 +296,10 @@ private:
 
 	std::map<ov::String, std::shared_ptr<mdl::Dump>> _dumps;
 	std::shared_mutex _dumps_lock;
+
+	// Session ids by the session value their players carry
+	std::map<ov::String, session_id_t> _session_ids_by_value;
+	std::shared_mutex _session_ids_by_value_lock;
 
 	// DRM
 	[[maybe_unused]] bool _indentity_enabled = false; // for custom license server and player purposes
@@ -342,6 +357,8 @@ private:
 	// PROGRAM-DATE-TIME
 	bool _first_chunk = true;
 	int64_t _wallclock_offset_ms = 0;
+	// DTS of the first packet received, which arrived at the published time
+	std::optional<double> _first_packet_timestamp_ms;
 
 	// ConcludeLive
 	// Append #EXT-X-ENDLIST all chunklists, and no more update segment and chunklist
@@ -352,14 +369,25 @@ private:
 	bool IsVttEnabled() const;
 	bool AddVttPackager(const std::shared_ptr<const MediaTrack> &track);
 	std::shared_ptr<webvtt::Packager> GetVttPackager(const int32_t &track_id) const;
+	// Closes the subtitle segment that mirrors the reference's completed segment
+	// and hands it the segment's markers
+	bool MakeVttSegment(const std::shared_ptr<webvtt::Packager> &vtt_packager, const int32_t &vtt_track_id, const int32_t &reference_track_id, const int64_t &segment_number, const std::shared_ptr<base::modules::Segment> &segment);
 	std::map<int32_t, std::shared_ptr<webvtt::Packager>> GetVttPackagers() const;
 
 	bool _vtt_enabled = false;
 	// Decided at Start() among the tracks that are actually packaged
 	int32_t _reference_track_id = -1;
 
+	// Created at Start() before any packet arrives; packets pass it only until
+	// every track has started, so a stream that joined mid-GOP starts on a keyframe
+	std::shared_ptr<LLHlsKeyframeStartAligner> _keyframe_start_aligner;
+
 	std::map<int32_t, std::shared_ptr<webvtt::Packager>> _vtt_packagers;
 	mutable std::shared_mutex _vtt_packagers_lock;
+
+	// Subtitle segments that left the playlists but stay servable, oldest first. Only the
+	// reference track's segment deletion touches it, which its storage serializes
+	std::deque<uint32_t> _vtt_retained_segment_numbers;
 
 	bool CreateOriginSessionPool();
 };

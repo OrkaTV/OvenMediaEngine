@@ -11,6 +11,7 @@
 #include <base/modules/marker/marker.h>
 #include <base/ovlibrary/ovlibrary.h>
 
+#include <algorithm>
 #include <atomic>
 #include <map>
 #include <optional>
@@ -32,18 +33,24 @@ namespace bmff
 		// Whether end_us is the exact end or the aim to cut at or after
 		bool exact = false;
 
+		// An immediate marker cut decided elsewhere: the segment ends right at
+		// end_us on every track, keyframe or not
+		bool marker_cut = false;
+
 		// The name of the segment being accumulated
 		int64_t segment_number = -1;
 	};
 
-	// What a completed segment actually was. has_marker is filled at the
-	// settlement, from the markers the segment consumed.
+	// What a completed segment actually was. has_marker and marker_cut are
+	// filled at the settlement, from the markers the segment consumed.
 	struct CompletedSegment
 	{
 		int64_t number = -1;
 		int64_t start_timestamp_us = 0;
 		int64_t duration_us = 0;
 		bool has_marker = false;
+		// The segment ended right at an immediate CUE-OUT
+		bool marker_cut = false;
 	};
 
 	// What settling a completion yields for the caller
@@ -197,6 +204,12 @@ namespace bmff
 		CompletionResult OnDiscontinuity(const CompletedSegment &completed);
 
 	protected:
+		// Positions and durations are converted from the source timebase one value
+		// at a time, so a plan can be missed by a microsecond. Missing it costs a
+		// whole keyframe interval, and a millisecond is far below one frame, so it
+		// can never bring a cut forward to the wrong frame.
+		static constexpr int64_t kPlanSlackUs = 1000;
+
 		// The policy's share of the settlements; the marker and numbering
 		// bookkeeping is already taken care of. covered_markers are the pending
 		// markers this segment consumed; they are attached to the segment by the
@@ -226,6 +239,13 @@ namespace bmff
 			return _first_sample_end_us.load(std::memory_order_relaxed);
 		}
 
+		// The longest keyframe interval seen since the previous segment started,
+		// 0 until two keyframes have arrived; how far away the next keyframe can be
+		int64_t GetLongestRecentKeyframeIntervalUs() const
+		{
+			return std::max(_longest_keyframe_interval_us, _previous_longest_keyframe_interval_us);
+		}
+
 		int64_t _segment_duration_us = 0;
 		int64_t _chunk_duration_us = 0;
 		// The cadence this track really cuts at. A break must span at least one
@@ -235,10 +255,29 @@ namespace bmff
 		LLHlsCueOutCutMode _cue_out_cut_mode = LLHlsCueOutCutMode::Keyframe;
 		ov::String _log_context;
 
+		// A boundary off this track's keyframes is reported once; later ones
+		// go to the debug log
+		bool _keyframe_cut_warned = false;
+
 		// The name of the segment accumulating now, advanced by the settlements
 		int64_t _next_segment_number = 0;
 
 	private:
+		// Where a track ends its segment when the sample at an exact boundary
+		// is not one of its keyframes: a keyframe within one part before the
+		// boundary, or else the first one after it
+		struct KeyframeCut
+		{
+			// The keyframe is chosen; count samples go out ahead of it (the
+			// buffer size when the arriving frame is the keyframe)
+			bool decided = false;
+			// An earlier keyframe is the candidate so far; a later one could
+			// still be nearer, so the samples from it on stay back
+			bool pending = false;
+			size_t count = 0;
+		};
+		KeyframeCut PlanKeyframeCut(const std::vector<Sample> &sample_list, const SampleTiming &next_frame, int64_t boundary_us, int64_t stored_duration_us) const;
+
 		// The shared settlement: consume the covered markers, hand them to the
 		// policy's hook, and advance the numbering
 		CompletionResult Settle(const CompletedSegment &completed, bool discontinuity);
@@ -277,6 +316,8 @@ namespace bmff
 			// Whether one of them cut this segment, so the pacing knows this
 			// segment gained a boundary
 			bool cut_this_segment = false;
+			// Whether an immediate CUE-OUT ended this segment at its position
+			bool immediate_out_cut = false;
 		};
 
 		// Consume the markers this settlement takes over. A position the media
@@ -304,6 +345,16 @@ namespace bmff
 		// The first sample position this track saw; written once, on the same
 		// pass and for the same reason as the newest one
 		std::atomic<int64_t> _first_sample_end_us{-1};
+
+		// The keyframe intervals seen on the plan pass: the longest in the
+		// accumulating segment and in the one before it. A timeline can start
+		// below zero, so no position can stand for "none yet"
+		std::optional<int64_t> _last_keyframe_dts_us;
+		int64_t _longest_keyframe_interval_us = 0;
+		int64_t _previous_longest_keyframe_interval_us = 0;
+
+		// The frame of the latest plan pass; a break decided on it closes there
+		std::optional<int64_t> _arriving_dts_us;
 
 		// Where a propagated timeline break waits to cut, and where the last one
 		// landed (the dedup floor). A track changing configuration requests the

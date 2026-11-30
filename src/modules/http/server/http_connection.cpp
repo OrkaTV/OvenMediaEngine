@@ -11,15 +11,17 @@ namespace http
 	{
 		HttpConnection::HttpConnection(const std::shared_ptr<HttpServer> &server, const std::shared_ptr<ov::ClientSocket> &client_socket)
 		{
+			static std::atomic<uint32_t> last_id = 0;
+
+			_id = ++last_id;
 			_server = server;
 			_client_socket = client_socket;
 			_connection_type = ConnectionType::Http11; // Default to HTTP/1.1
 		}
 
-		// Get Id from socket
 		uint32_t HttpConnection::GetId() const
 		{
-			return _client_socket->GetNativeHandle();
+			return _id;
 		}
 
 		void HttpConnection::SetUserData(std::any user_data)
@@ -35,6 +37,11 @@ namespace http
 		void HttpConnection::AddUserData(const ov::String &key, std::any user_data)
 		{
 			_user_data_map[key] = std::move(user_data);
+		}
+
+		void HttpConnection::RemoveUserData(const ov::String &key)
+		{
+			_user_data_map.erase(key);
 		}
 
 		const std::any *HttpConnection::GetUserData(const ov::String &key) const
@@ -71,13 +78,24 @@ namespace http
 		{
 			if (_connection_type == ConnectionType::WebSocket)
 			{
-				if (_websocket_session != nullptr)
+				auto websocket_session = std::atomic_load(&_websocket_session);
+				if (websocket_session != nullptr)
 				{
-					_websocket_session->Ping();
+					websocket_session->Ping();
 				}
 			}
 
 			CheckTimeout();
+
+			// The timer is shared by every connection, so a connection busy with a request waits for the next round
+			std::unique_lock<std::recursive_mutex> lock(_close_mutex, std::try_to_lock);
+			if ((lock.owns_lock() == true) && (_closed == false))
+			{
+				for (auto &interceptor : _need_to_close_interceptors)
+				{
+					interceptor->OnRepeat(GetSharedPtr());
+				}
+			}
 
 			return true;
 		}
@@ -165,7 +183,7 @@ namespace http
 
 		std::shared_ptr<ws::WebSocketSession> HttpConnection::GetWebSocketSession() const
 		{
-			return _websocket_session;
+			return std::atomic_load(&_websocket_session);
 		}
 		
 		// Get Interceptor
@@ -236,8 +254,9 @@ namespace http
 		{
 			_connection_type = ConnectionType::WebSocket;
 					
-			_websocket_session = std::make_shared<ws::WebSocketSession>(_http_transaction);
-			_websocket_session->Upgrade();
+			auto websocket_session = std::make_shared<ws::WebSocketSession>(_http_transaction);
+			std::atomic_store(&_websocket_session, websocket_session);
+			websocket_session->Upgrade();
 
 			return true;
 		}
@@ -266,10 +285,7 @@ namespace http
 				_websocket_frame.reset();
 			}
 
-			if (_websocket_session != nullptr)
-			{
-				_websocket_session.reset();
-			}
+			std::atomic_store(&_websocket_session, std::shared_ptr<ws::WebSocketSession>());
 			
 			std::unique_lock<std::mutex> map_guard(_http_stream_map_guard);
 			_http_stream_map.clear();
@@ -388,7 +404,8 @@ namespace http
 
 		ssize_t HttpConnection::OnWebSocketDataReceived(const std::shared_ptr<const ov::Data> &data)
 		{
-			if (_websocket_session == nullptr)
+			auto websocket_session = std::atomic_load(&_websocket_session);
+			if (websocket_session == nullptr)
 			{
 				return -1;
 			}
@@ -401,22 +418,22 @@ namespace http
 			ssize_t read_bytes = 0;
 			if (_websocket_frame->Process(data, &read_bytes))
 			{
-				if (_websocket_session->OnFrameReceived(_websocket_frame) == false)
+				if (websocket_session->OnFrameReceived(_websocket_frame) == false)
 				{
 					Close(PhysicalPortDisconnectReason::Error);
 					return -1;
 				}
 
-				if (_websocket_session->GetStatus() == HttpExchange::Status::Exchanging)
+				if (websocket_session->GetStatus() == HttpExchange::Status::Exchanging)
 				{
 					// Normal
 				}
-				else if (_websocket_session->GetStatus() == HttpExchange::Status::Completed)
+				else if (websocket_session->GetStatus() == HttpExchange::Status::Completed)
 				{
 					Close(PhysicalPortDisconnectReason::Disconnect);
 					return -1;
 				}
-				else if (_websocket_session->GetStatus() == HttpExchange::Status::Error)
+				else if (websocket_session->GetStatus() == HttpExchange::Status::Error)
 				{
 					Close(PhysicalPortDisconnectReason::Error);
 					return -1;
@@ -429,6 +446,12 @@ namespace http
 				}
 
 				_websocket_frame.reset();
+			}
+			else if (read_bytes < 0)
+			{
+				// Could not parse the frame
+				Close(PhysicalPortDisconnectReason::Error);
+				return -1;
 			}
 
 			return read_bytes;

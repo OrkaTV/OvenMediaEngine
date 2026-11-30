@@ -11,7 +11,7 @@
 
 #include <base/info/application.h>
 #include <base/ovlibrary/byte_io.h>
-#include <modules/bitstream/aac/aac_adts.h>
+#include <modules/bitstream/aac/aac_adts_splitter.h>
 #include <modules/rtp_rtcp/rtp_depacketizer_mpeg4_generic_audio.h>
 
 #include "rtspc_provider.h"
@@ -91,9 +91,11 @@ namespace pvd
 			_rtp_rtcp->Stop();
 		}
 
-		if (_signalling_socket != nullptr)
+		auto signalling_socket = std::atomic_load(&_signalling_socket);
+
+		if (signalling_socket != nullptr)
 		{
-			_signalling_socket->Close();
+			signalling_socket->Close();
 		}
 	}
 
@@ -103,6 +105,15 @@ namespace pvd
 		if (!(GetState() == State::IDLE || GetState() == State::ERROR || GetState() == State::STOPPED))
 		{
 			return true;
+		}
+
+		// A stream in `ERROR` is resumed without a stop, so the motor may still be reading its old connection
+		_connection_released = true;
+
+		{
+			ov::LockGuard lock(_connection_lock);
+			_connection_ready = false;
+			Release();
 		}
 
 		_curr_url = url;
@@ -139,13 +150,7 @@ namespace pvd
 
 		_origin_response_time_msec = stop_watch.Elapsed();
 
-		// Stream was created completly
-		_stream_metrics = StreamMetrics(*std::static_pointer_cast<info::Stream>(PullStream::GetSharedPtr()));
-		if (_stream_metrics != nullptr)
-		{
-			_stream_metrics->SetOriginConnectionTimeMSec(_origin_request_time_msec);
-			_stream_metrics->SetOriginSubscribeTimeMSec(_origin_response_time_msec);
-		}
+		SetOriginTimings(_origin_request_time_msec, _origin_response_time_msec);
 
 		return true;
 	}
@@ -163,12 +168,13 @@ namespace pvd
 			return true;
 		}
 
-		if (!RequestStop())
-		{
-			// Force terminate
-			SetState(State::ERROR);
-		}
+		_connection_released = true;
 
+		ov::LockGuard lock(_connection_lock);
+
+		_connection_ready = false;
+
+		RequestStop();
 		Release();
 
 		ov::Node::Stop();
@@ -205,19 +211,21 @@ namespace pvd
 		auto socket_address = ov::SocketAddress::CreateAndGetFirst(_curr_url->Host(), _curr_url->Port() == 0 ? 554 : _curr_url->Port());
 
 		// Connect
-		_signalling_socket = signalling_socket_pool->AllocSocket(socket_address.GetFamily());
-		if (_signalling_socket == nullptr)
+		auto signalling_socket = signalling_socket_pool->AllocSocket(socket_address.GetFamily());
+
+		if (signalling_socket == nullptr)
 		{
 			SetState(State::ERROR);
 			logte("To create client socket is failed.");
 
-			_signalling_socket = nullptr;
 			return false;
 		}
 
-		_signalling_socket->MakeBlocking();
+		std::atomic_store(&_signalling_socket, signalling_socket);
 
-		auto error = _signalling_socket->Connect(socket_address, 3000);
+		signalling_socket->MakeBlocking();
+
+		auto error = signalling_socket->Connect(socket_address, 3000);
 		if (error != nullptr)
 		{
 			SetState(State::ERROR);
@@ -237,7 +245,7 @@ namespace pvd
 			return false;
 		}
 
-		auto describe = std::make_shared<RtspMessage>(RtspMethod::DESCRIBE, GetNextCSeq(), _curr_url->ToUrlString(true));
+		auto describe = std::make_shared<RtspMessage>(RtspMethod::DESCRIBE, GetNextCSeq(), _curr_url->ToUrlString(true, false));
 		describe->AddHeaderField(std::make_shared<RtspHeaderField>(RtspHeaderFieldType::Accept, "application/sdp"));
 		describe->AddHeaderField(std::make_shared<RtspHeaderField>(RtspHeaderFieldType::UserAgent, RTSP_USER_AGENT_NAME));
 
@@ -650,7 +658,7 @@ namespace pvd
 			return false;
 		}
 
-		auto play = std::make_shared<RtspMessage>(RtspMethod::PLAY, GetNextCSeq(), _curr_url->ToUrlString(true));
+		auto play = std::make_shared<RtspMessage>(RtspMethod::PLAY, GetNextCSeq(), _curr_url->ToUrlString(true, false));
 		if (_authorization_field != nullptr)
 		{
 			// If authorization method is Digest, update the method and uri
@@ -698,17 +706,23 @@ namespace pvd
 
 		_ping_timer.Start();
 
+		{
+			ov::LockGuard lock(_connection_lock);
+			_connection_released = false;
+			_connection_ready = true;
+		}
+
 		return true;
 	}
 
-	bool RtspcStream::RequestStop()
+	void RtspcStream::RequestStop()
 	{
 		if (GetState() != State::PLAYING)
 		{
-			return false;
+			return;
 		}
 
-		auto teardown = std::make_shared<RtspMessage>(RtspMethod::TEARDOWN, GetNextCSeq(), _curr_url->ToUrlString(true));
+		auto teardown = std::make_shared<RtspMessage>(RtspMethod::TEARDOWN, GetNextCSeq(), _curr_url->ToUrlString(true, false));
 		if (_authorization_field != nullptr)
 		{
 			// If authorization method is Digest, update the method and uri
@@ -726,34 +740,17 @@ namespace pvd
 		}
 		teardown->AddHeaderField(std::make_shared<RtspHeaderField>(RtspHeaderFieldType::UserAgent, RTSP_USER_AGENT_NAME));
 
+		// The response is not awaited: the connection is closed right after
 		if (SendRequestMessage(teardown) == false)
 		{
-			SetState(State::ERROR);
 			logte("Could not request Stop to RTSP server (%s)", _curr_url->ToUrlString().CStr());
-			return false;
 		}
-
-		auto reply = ReceiveResponse(teardown->GetCSeq(), 3000);
-		if (reply == nullptr)
-		{
-			SetState(State::ERROR);
-			logte("No response(CSeq : %u) was received from the rtsp server(%s)", teardown->GetCSeq(), _curr_url->ToUrlString().CStr());
-			return false;
-		}
-		else if (reply->GetStatusCode() != 200)
-		{
-			SetState(State::ERROR);
-			logte("Rtsp server(%s) rejected the describe request : %d(%s)", _curr_url->ToUrlString().CStr(), reply->GetStatusCode(), reply->GetReasonPhrase().CStr());
-			return false;
-		}
-
-		return true;
 	}
 
 	bool RtspcStream::Ping()
 	{
 		// GET_PARAMETER
-		auto get_parameter = std::make_shared<RtspMessage>(RtspMethod::GET_PARAMETER, GetNextCSeq(), _curr_url->ToUrlString(true));
+		auto get_parameter = std::make_shared<RtspMessage>(RtspMethod::GET_PARAMETER, GetNextCSeq(), _curr_url->ToUrlString(true, false));
 		if (_authorization_field != nullptr)
 		{
 			// If authorization method is Digest, update the method and uri
@@ -770,7 +767,7 @@ namespace pvd
 			get_parameter->AddHeaderField(std::make_shared<RtspHeaderField>(RtspHeaderFieldType::Session, _rtsp_session_id));
 		}
 
-		if (SendRequestMessage(get_parameter, false) == false)
+		if (SendRequestMessage(get_parameter) == false)
 		{
 			SetState(State::ERROR);
 			logte("Could not request GET_PARAMETER to RTSP server (%s)", _curr_url->ToUrlString().CStr());
@@ -787,76 +784,25 @@ namespace pvd
 		return _cseq++;
 	}
 
-	bool RtspcStream::SubscribeResponse(const std::shared_ptr<RtspMessage> &request_message)
+	bool RtspcStream::SendRequestMessage(const std::shared_ptr<RtspMessage> &message)
 	{
-		ov::LockGuard<ov::Mutex> lock(_response_subscriptions_lock);
-		_response_subscriptions.emplace(request_message->GetCSeq(), std::make_shared<ResponseSubscription>(request_message));
-		return true;
-	}
-
-	std::shared_ptr<RtspcStream::ResponseSubscription> RtspcStream::PopResponseSubscription(uint32_t cseq)
-	{
-		ov::LockGuard<ov::Mutex> lock(_response_subscriptions_lock);
-		auto it = _response_subscriptions.find(cseq);
-		if (it == _response_subscriptions.end())
-		{
-			logtt("There is no request message to receive a response. (CSeq : %u)", cseq);
-			return nullptr;
-		}
-
-		auto request_response = it->second;
-
-		// Remove waited request message
-		_response_subscriptions.erase(it);
-
-		return request_response;
-	}
-
-	bool RtspcStream::SendRequestMessage(const std::shared_ptr<RtspMessage> &message, bool wait_for_response)
-	{
-		if (wait_for_response == true)
-		{
-			// Add to RequestedMap to receive reply
-			SubscribeResponse(message);
-		}
-
-		// Send
-		return _signalling_socket->Send(message->GetMessage());
+		return std::atomic_load(&_signalling_socket)->Send(message->GetMessage());
 	}
 
 	std::shared_ptr<RtspMessage> RtspcStream::ReceiveResponse(uint32_t cseq, uint64_t timeout_ms)
 	{
-		auto request_response = PopResponseSubscription(cseq);
-		if (request_response == nullptr)
+		auto reply = ReceiveMessage(timeout_ms);
+		if (reply == nullptr)
 		{
 			return nullptr;
 		}
-
-		// When the stream is playing, another thread receives a message and notifies it.
-		if (GetState() == State::PLAYING)
+		else if (reply->GetCSeq() != cseq)
 		{
-			return request_response->WaitForResponse(timeout_ms);
-		}
-		// Otherwise, the response must be received directly from the socket.
-		else
-		{
-			auto reply = ReceiveMessage(timeout_ms);
-			// If the stream is not in the playing state, the client cannot receive unexpected CSeq.
-			if (reply == nullptr)
-			{
-				// timed out
-				return nullptr;
-			}
-			else if (reply->GetCSeq() != cseq)
-			{
-				logte("Unexpected CSeq : %u (expected : %u)", reply->GetCSeq(), cseq);
-				return nullptr;
-			}
-
-			return reply;
+			logte("Unexpected CSeq : %u (expected : %u)", reply->GetCSeq(), cseq);
+			return nullptr;
 		}
 
-		return nullptr;
+		return reply;
 	}
 
 	std::shared_ptr<RtspMessage> RtspcStream::ReceiveMessage(int64_t timeout_msec)
@@ -889,13 +835,15 @@ namespace pvd
 	{
 		uint8_t buffer[65535];
 
+		auto signalling_socket = std::atomic_load(&_signalling_socket);
+
 		if (non_block == false && timeout_msec != 0)
 		{
 			struct timeval tv = {timeout_msec / 1000, (timeout_msec % 1000) * 1000};
-			_signalling_socket->SetRecvTimeout(tv);
+			signalling_socket->SetRecvTimeout(tv);
 		}
 
-		auto result = _signalling_socket->Recv(buffer, 65535, non_block);
+		auto result = signalling_socket->Recv(buffer, 65535, non_block);
 		if (result.has_value() == false)
 		{
 			logte("[%s/%s] An error occurred while receiving packet: %s", GetApplicationName(), GetName().CStr(), result.error()->What());
@@ -922,13 +870,27 @@ namespace pvd
 		return true;
 	}
 
-	int RtspcStream::GetFileDescriptorForDetectingEvent()
+	std::shared_ptr<ov::Socket> RtspcStream::GetSocketForDetectingEvent()
 	{
-		return _signalling_socket->GetSocket().GetNativeHandle();
+		return std::atomic_load(&_signalling_socket);
 	}
 
 	PullStream::ProcessMediaResult RtspcStream::ProcessMediaPacket()
 	{
+		// The connection is being released or replaced. Returning without reading also keeps the motor from stopping the stream.
+		if (_connection_released)
+		{
+			return ProcessMediaResult::PROCESS_MEDIA_TRY_AGAIN;
+		}
+
+		ov::LockGuard lock(_connection_lock);
+
+		// The motor passed the check above just before a stop or a start released the connection
+		if (_connection_ready == false)
+		{
+			return ProcessMediaResult::PROCESS_MEDIA_TRY_AGAIN;
+		}
+
 		// Ping
 		if (_ping_timer.IsElapsed((_rtsp_session_timeout_sec / 2) * 1000))
 		{
@@ -952,16 +914,8 @@ namespace pvd
 				auto rtsp_message = _rtsp_demuxer.PopMessage();
 				if (rtsp_message->GetMessageType() == RtspMessageType::RESPONSE)
 				{
-					// Find Request
-					auto subscription = PopResponseSubscription(rtsp_message->GetCSeq());
-					if (subscription == nullptr)
-					{
-						// Non subscription message, ignore
-						logti("Received Message : %s", rtsp_message->DumpHeader().CStr());
-						continue;
-					}
-
-					subscription->OnResponseReceived(rtsp_message);
+					// No request in `PLAYING` waits for its response
+					logti("Received Message : %s", rtsp_message->DumpHeader().CStr());
 				}
 				else if (rtsp_message->GetMessageType() == RtspMessageType::REQUEST)
 				{
@@ -1082,96 +1036,35 @@ namespace pvd
 			  channel, first_rtp_packet->PayloadType(), first_rtp_packet->Ssrc(), first_rtp_packet->Timestamp(), adjusted_timestamp, track->GetTimeBase().GetExpr(), static_cast<double>(adjusted_timestamp) * track->GetTimeBase().GetExpr());
 
 		// A single RTP packet may carry several AAC access units (e.g. MediaMTX/gortsplib aggregates AUs),
-		// and our depacketizer assembles them into one ADTS buffer with one timestamp.
-		// fMP4/LL-HLS requires one access unit (one AAC frame) per sample,
-		// so split the assembled ADTS stream into per-frame MediaPackets here,
-		// advancing the timestamp by one frame duration.
-		// Otherwise the packager emits a single oversized sample per RTP packet (N frames glued together),
-		// which strict fMP4 audio decoders (e.g. Safari) reject.
+		// which our depacketizer assembles into one ADTS buffer with one timestamp. An fMP4 sample must hold one AAC frame.
 		if (track->GetCodecId() == cmn::MediaCodecId::Aac)
 		{
-			const int64_t timescale			= track->GetTimeBase().GetDen();
-			const int64_t samples_per_frame = (track->GetAudioSamplesPerFrame() > 0) ? track->GetAudioSamplesPerFrame() : 1024;
+			const auto split = AacAdtsSplitter::Split(bitstream->GetDataAs<uint8_t>(), bitstream->GetLength(), track->GetTimeBase().GetDen(), track->GetAudioSamplesPerFrame());
 
-			// Forward each frame as a copy-on-write slice of the assembled ADTS buffer (no per-frame copy).
-			auto data						= bitstream->GetDataAs<uint8_t>();
-			const auto length				= bitstream->GetLength();
-
-			// frame_duration is resolved once from the first ADTS header; the sample rate is constant per track.
-			int64_t frame_duration			= 0;
-			size_t offset					= 0;
-
-			auto frame_pts					= adjusted_timestamp;
-			auto frame_dts					= adjusted_timestamp;
-
-			while ((offset + ADTS_MIN_SIZE) <= length)
+			if (split.stop_reason.IsEmpty() == false)
 			{
-				AACAdts adts;
+				logtd("[%s] AAC ADTS splitting of the assembled buffer (channel %u): %s",
+					  GetNamePath().CStr(), channel, split.stop_reason.CStr());
+			}
 
-				if (AACAdts::Parse(data + offset, length - offset, adts) == false)
-				{
-					logtd(
-						"[%s] Stopped AAC ADTS splitting: no valid ADTS header at offset %zu/%zu (channel %u). "
-						"The assembled buffer is likely truncated or corrupted (e.g. RTP packet loss).",
-						GetNamePath().CStr(), offset, length, channel);
-					break;
-				}
-
-				const auto frame_length = adts.AacFrameLength();
-				if ((frame_length < ADTS_MIN_SIZE) || ((offset + frame_length) > length))
-				{
-					logtd(
-						"[%s] Stopped AAC ADTS splitting: frame length %u at offset %zu exceeds assembled buffer %zu (channel %u). "
-						"The assembled buffer is likely truncated or corrupted (e.g. RTP packet loss).",
-						GetNamePath().CStr(), static_cast<uint32_t>(frame_length), offset, length, channel);
-					break;
-				}
-
-				// Resolve the per-frame duration once; the sample rate is constant within a track.
-				//
-				// NOTE: an invalid sampling-frequency index trips `OV_ASSERT2()` in debug builds,
-				// which is intentional (it surfaces malformed input).
-				// Release builds `return 0;`. A non-positive duration (invalid sample rate or timebase) means we cannot time the frames,
-				// so we stop splitting and forward the whole assembled buffer unsplit below instead of emitting identical-timestamp samples.
-				if (frame_duration == 0)
-				{
-					const auto samplerate = adts.Samplerate();
-
-					if (samplerate != 0)
-					{
-						frame_duration = cmn::Rational::Rescale(samples_per_frame, cmn::Rational(1, static_cast<int32_t>(samplerate)), cmn::Rational(1, static_cast<int32_t>(timescale)));
-					}
-
-					if (frame_duration <= 0)
-					{
-						logtd(
-							"[%s] Stopped AAC ADTS splitting: cannot resolve per-frame duration (samplerate %u, timescale %" PRId64 ", channel %u). Forwarding the buffer unsplit.",
-							GetNamePath().CStr(), samplerate, timescale, channel);
-						break;
-					}
-				}
-
+			// Each frame is a copy-on-write slice of the assembled ADTS buffer.
+			for (const auto &frame : split.frames)
+			{
 				auto media_packet = std::make_shared<MediaPacket>(
 					track->GetMediaType(),
 					track->GetId(),
-					bitstream->Subdata(offset, frame_length),
-					frame_pts,
-					frame_dts,
+					bitstream->Subdata(frame.offset, frame.length),
+					adjusted_timestamp + frame.timestamp_offset,
+					adjusted_timestamp + frame.timestamp_offset,
 					-1LL,
 					MediaPacketFlag::Unknown,
 					bitstream_format,
 					packet_type);
 				SendFrame(media_packet);
-
-				frame_pts += frame_duration;
-				frame_dts += frame_duration;
-				offset += frame_length;
 			}
 
-			if (offset == 0)
+			if (split.frames.empty())
 			{
-				// No frame could be emitted (unparseable first frame, assembled buffer shorter than an ADTS header,
-				// or indeterminable timing): forward the whole assembled buffer unsplit, preserving the previous behavior.
 				auto media_packet = std::make_shared<MediaPacket>(track->GetMediaType(),
 																  track->GetId(),
 																  bitstream,
@@ -1182,14 +1075,6 @@ namespace pvd
 																  bitstream_format,
 																  packet_type);
 				SendFrame(media_packet);
-			}
-			else if ((offset < length) && ((length - offset) < ADTS_MIN_SIZE))
-			{
-				// The loop ended on a truncated tail: fewer than one ADTS header (`< ADTS_MIN_SIZE`) remained.
-				// A mid-stream break on a malformed header/length leaves `>= ADTS_MIN_SIZE` bytes and was already
-				// logged at the break, so it is excluded here to avoid double logging.
-				logtd("[%s] Dropped %zu trailing byte(s) of the assembled AAC buffer after splitting (offset %zu/%zu, channel %u).",
-					  GetNamePath().CStr(), static_cast<size_t>(length - offset), offset, length, channel);
 			}
 
 			return;
@@ -1271,7 +1156,7 @@ namespace pvd
 		}
 
 		ov::String control_url;
-		control_url = ov::String::FormatString("%s/%s", _curr_url->ToUrlString(false).CStr(), control.CStr());
+		control_url = ov::String::FormatString("%s/%s", _curr_url->ToUrlString(false, false).CStr(), control.CStr());
 		if (_curr_url->HasQueryString())
 		{
 			control_url.AppendFormat("?%s", _curr_url->Query().CStr());
@@ -1312,7 +1197,7 @@ namespace pvd
 			ByteWriter<uint16_t>::WriteBigEndian(&ptr[2], data->GetLength());
 			channel_data->Append(data);
 
-			return _signalling_socket->Send(channel_data);
+			return std::atomic_load(&_signalling_socket)->Send(channel_data);
 		}
 		else
 		{
