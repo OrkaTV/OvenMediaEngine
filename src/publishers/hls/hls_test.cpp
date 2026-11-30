@@ -142,6 +142,7 @@ TEST(HlsMediaPlaylist, SnapshotMatchesTheLivePlaylistWindow)
 	HlsMediaPlaylist::HlsMediaPlaylistConfig config;
 	config.segment_count = 2;
 	HlsMediaPlaylist playlist("video", "video.m3u8", config);
+	playlist.SetWallclockOffset(0);
 
 	for (int64_t number = 0; number < 4; number++)
 	{
