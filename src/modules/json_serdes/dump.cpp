@@ -56,6 +56,12 @@ namespace serdes
 			}
 		}
 
+		auto json_include_existing_segments = json_body["includeExistingSegments"];
+		if (json_include_existing_segments.empty() == false && json_include_existing_segments.isBool() == true)
+		{
+			dump->SetIncludeExistingSegments(json_include_existing_segments.asBool());
+		}
+
 		// userData
 		auto json_user_data = json_body["userData"];
 		if (json_user_data.empty() == false && json_user_data.isString() == true)
@@ -76,6 +82,7 @@ namespace serdes
 		SetString(response, "infoFile", record->GetInfoFileUrl(), Optional::True);
 		SetString(response, "userData", record->GetUserData(), Optional::True);
 		SetBool(response, "enabled", record->IsEnabled());
+		SetBool(response, "includeExistingSegments", record->IsIncludeExistingSegments());
 
 		// playlist	
 		if (record->GetPlaylists().size() > 0)

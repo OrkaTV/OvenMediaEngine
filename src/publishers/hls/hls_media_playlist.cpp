@@ -178,10 +178,15 @@ HlsMediaPlaylist::Snapshot HlsMediaPlaylist::GetSnapshot(bool rewind) const
 	return snapshot;
 }
 
-ov::String HlsMediaPlaylist::BuildString(bool rewind, std::vector<std::shared_ptr<base::modules::Segment>> *segments) const
+ov::String HlsMediaPlaylist::MakeInitialSegmentString(const std::shared_ptr<base::modules::Segment> &segment) const
+{
+	std::shared_lock<std::shared_mutex> lock(_segments_mutex);
+	return BuildHeaderString(false, segment) + MakeSegmentString(segment);
+}
+
+ov::String HlsMediaPlaylist::BuildHeaderString(bool rewind, const std::shared_ptr<base::modules::Segment> &first_segment) const
 {
 	ov::String result = "#EXTM3U\n";
-
 	result += ov::String::FormatString("#EXT-X-VERSION:%d\n", 3);
 	if (rewind == true && _config.event_playlist_type == true)
 	{
@@ -189,26 +194,9 @@ ov::String HlsMediaPlaylist::BuildString(bool rewind, std::vector<std::shared_pt
 	}
 	result += ov::String::FormatString("#EXT-X-TARGETDURATION:%zu\n", _config.target_duration);
 
-	if (_segments.empty() == true)
+	if (first_segment == nullptr)
 	{
 		return result;
-	}
-
-	std::shared_ptr<base::modules::Segment> first_segment = _segments.begin()->second;
-	if (rewind == false)
-	{
-		size_t segment_size = _segments.size();
-		size_t shift_count = segment_size > _config.segment_count ? _config.segment_count : segment_size - 1;
-		uint64_t last_segment_number = _segments.rbegin()->second->GetNumber();
-
-		auto it = _segments.find(last_segment_number - shift_count);
-		if (it == _segments.end())
-		{
-			logte("Failed to find the first segment number %" PRIu64 "\n", last_segment_number - shift_count);
-			return result;
-		}
-
-		first_segment = it->second;
 	}
 
 	result += ov::String::FormatString("#EXT-X-MEDIA-SEQUENCE:%" PRIu64 "\n", first_segment->GetNumber());
@@ -229,6 +217,35 @@ ov::String HlsMediaPlaylist::BuildString(bool rewind, std::vector<std::shared_pt
 		}
 		result += ov::String::FormatString("#EXT-X-DISCONTINUITY-SEQUENCE:%" PRId64 "\n", discontinuity_sequence);
 	}
+
+	return result;
+}
+
+ov::String HlsMediaPlaylist::BuildString(bool rewind, std::vector<std::shared_ptr<base::modules::Segment>> *segments) const
+{
+	if (_segments.empty() == true)
+	{
+		return BuildHeaderString(rewind, nullptr);
+	}
+
+	std::shared_ptr<base::modules::Segment> first_segment = _segments.begin()->second;
+	if (rewind == false)
+	{
+		size_t segment_size = _segments.size();
+		size_t shift_count = segment_size > _config.segment_count ? _config.segment_count : segment_size - 1;
+		uint64_t last_segment_number = _segments.rbegin()->second->GetNumber();
+
+		auto it = _segments.find(last_segment_number - shift_count);
+		if (it == _segments.end())
+		{
+			logte("Failed to find the first segment number %" PRIu64 "\n", last_segment_number - shift_count);
+			return BuildHeaderString(rewind, nullptr);
+		}
+
+		first_segment = it->second;
+	}
+
+	ov::String result = BuildHeaderString(rewind, first_segment);
 
 	for (auto it = _segments.find(first_segment->GetNumber()); it != _segments.end(); it++)
 	{

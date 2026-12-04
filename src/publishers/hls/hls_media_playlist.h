@@ -70,6 +70,7 @@ public:
 
 	ov::String ToString(bool rewind) const;
 	Snapshot GetSnapshot(bool rewind) const;
+	ov::String MakeInitialSegmentString(const std::shared_ptr<base::modules::Segment> &segment) const;
 	ov::String MakeSegmentString(const std::shared_ptr<base::modules::Segment> &segment) const;
 	std::shared_ptr<base::modules::Segment> GetLatestSegment() const;
 
@@ -79,6 +80,7 @@ public:
 
 private:
 	ov::String BuildString(bool rewind, std::vector<std::shared_ptr<base::modules::Segment>> *segments) const;
+	ov::String BuildHeaderString(bool rewind, const std::shared_ptr<base::modules::Segment> &first_segment) const;
 
 	// Recompute the cached CODECS union. Caller must hold _segments_mutex exclusively.
 	void RebuildCodecsParameter();

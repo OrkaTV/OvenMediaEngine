@@ -242,6 +242,7 @@ namespace api
 		// 	"outputPath": "/tmp/",
 		// 	"publisher": "llhls" | "hls", // Optional, defaults to llhls
 		// 	"playlist" : ["llhls.m3u8", "abr.m3u8"],
+		// 	"includeExistingSegments": true, // Optional, defaults to true
 		// 	"userData":{
 		// 		"fileName" : "s3.info",
 		// 		"fileData" : "s3://id:password@bucket_name/obj_name"
