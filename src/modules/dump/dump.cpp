@@ -26,6 +26,7 @@ namespace mdl
 		SetOutputPath(info.GetOutputPath());
 		SetInfoFile(info.GetInfoFileUrl());
 		SetPlaylists(info.GetPlaylists());
+		SetIncludeExistingSegments(info.IsIncludeExistingSegments());
 	}
 
 	Dump::Dump(const std::shared_ptr<info::Dump> &info)

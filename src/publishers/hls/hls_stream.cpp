@@ -1621,8 +1621,8 @@ bool HlsStream::DumpSegment(const std::shared_ptr<mdl::Dump> &dump, const ov::St
 	// window, so rewriting playlist->ToString(false) would discard older dumped segments.
 	// Mountpoint for S3 cannot append to general-purpose buckets, but it can replace an
 	// object with one sequential write when mounted with --allow-overwrite.
-	// Configured HLS dumps start with the stream, so the first callback contains segment 0.
-	// API-started dumps seed this state atomically from the current live playlist window.
+	// API-started dumps either seed this state from the current live playlist window or
+	// record its last segment as a cutoff so a resumed interval starts with the next one.
 	auto playlist = GetMediaPlaylist(packager_id);
 	if (!playlist)
 	{
@@ -1644,6 +1644,10 @@ bool HlsStream::DumpSegment(const std::shared_ptr<mdl::Dump> &dump, const ov::St
 		if (inserted)
 		{
 			it->second.text = playlist->ToString(false);
+		}
+		else if (it->second.text.IsEmpty())
+		{
+			it->second.text = playlist->MakeInitialSegmentString(segment);
 		}
 		else
 		{
@@ -1708,6 +1712,17 @@ std::tuple<bool, ov::String> HlsStream::StartDump(const std::shared_ptr<info::Du
 		auto snapshot = playlist->GetSnapshot(false);
 		if (snapshot.segments.empty())
 		{
+			continue;
+		}
+
+		if (info->IsIncludeExistingSegments() == false)
+		{
+			seeded_playlists.emplace(
+				packager_id,
+				DumpMediaPlaylist{
+					playlist->GetPlaylistFileName(),
+					ov::String(),
+					static_cast<int64_t>(snapshot.segments.back()->GetNumber())});
 			continue;
 		}
 
