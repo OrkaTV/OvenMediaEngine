@@ -1717,11 +1717,18 @@ std::tuple<bool, ov::String> HlsStream::StartDump(const std::shared_ptr<info::Du
 
 		if (info->IsIncludeExistingSegments() == false)
 		{
+			auto empty_playlist = playlist->MakeEmptyString(snapshot.segments.back()->GetNumber() + 1);
+			auto playlist_data = empty_playlist.ToData(false);
+			if (playlist_data == nullptr || DumpData(dump, playlist->GetPlaylistFileName(), playlist_data, false) == false)
+			{
+				return {false, ov::String::FormatString("Could not initialize media playlist for variant %s", packager_id.CStr())};
+			}
+
 			seeded_playlists.emplace(
 				packager_id,
 				DumpMediaPlaylist{
 					playlist->GetPlaylistFileName(),
-					playlist->MakeEmptyString(snapshot.segments.back()->GetNumber() + 1),
+					std::move(empty_playlist),
 					static_cast<int64_t>(snapshot.segments.back()->GetNumber())});
 			continue;
 		}
