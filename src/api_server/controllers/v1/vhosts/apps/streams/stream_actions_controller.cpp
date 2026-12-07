@@ -68,7 +68,19 @@ namespace api
 			auto output_stream_it = std::find_if(output_streams.begin(), output_streams.end(), [&](const auto &output_stream) {
 				return output_stream->GetName() == output_stream_name;
 			});
-			if (output_stream_it == output_streams.end())
+			std::shared_ptr<mon::StreamMetrics> output_stream;
+			if (output_stream_it != output_streams.end())
+			{
+				output_stream = *output_stream_it;
+			}
+			else if (stream->GetRepresentationType() == StreamRepresentationType::Relay &&
+					 stream->GetName() == output_stream_name)
+			{
+				// OriginMap and OriginMapStore relays are already publisher-facing
+				// streams, so they have no linked output metrics of their own.
+				output_stream = stream;
+			}
+			else
 			{
 				throw http::HttpError(http::StatusCode::NotFound,
 									  "Could not find output stream: [%s/%s/%s]",
@@ -79,7 +91,7 @@ namespace api
 			std::tuple<bool, ov::String> result;
 			if (publisher == "hls")
 			{
-				auto hls_stream = GetOutputStream<HlsStream>(*output_stream_it, PublisherType::Hls);
+				auto hls_stream = GetOutputStream<HlsStream>(output_stream, PublisherType::Hls);
 				if (hls_stream == nullptr)
 				{
 					throw http::HttpError(http::StatusCode::NotFound, "Could not find HLS output stream: %s", output_stream_name.CStr());
@@ -88,7 +100,7 @@ namespace api
 			}
 			else if (publisher == "llhls")
 			{
-				auto llhls_stream = GetOutputStream<LLHlsStream>(*output_stream_it, PublisherType::LLHls);
+				auto llhls_stream = GetOutputStream<LLHlsStream>(output_stream, PublisherType::LLHls);
 				if (llhls_stream == nullptr)
 				{
 					throw http::HttpError(http::StatusCode::NotFound, "Could not find LLHLS output stream: %s", output_stream_name.CStr());
@@ -126,7 +138,17 @@ namespace api
 			auto output_stream_it = std::find_if(output_streams.begin(), output_streams.end(), [&](const auto &output_stream) {
 				return output_stream->GetName() == output_stream_name;
 			});
-			if (output_stream_it == output_streams.end())
+			std::shared_ptr<mon::StreamMetrics> output_stream;
+			if (output_stream_it != output_streams.end())
+			{
+				output_stream = *output_stream_it;
+			}
+			else if (stream->GetRepresentationType() == StreamRepresentationType::Relay &&
+					 stream->GetName() == output_stream_name)
+			{
+				output_stream = stream;
+			}
+			else
 			{
 				throw http::HttpError(http::StatusCode::NotFound,
 									  "Could not find output stream: [%s/%s/%s]",
@@ -137,7 +159,7 @@ namespace api
 			std::tuple<bool, ov::String> result;
 			if (publisher == "hls")
 			{
-				auto hls_stream = GetOutputStream<HlsStream>(*output_stream_it, PublisherType::Hls);
+				auto hls_stream = GetOutputStream<HlsStream>(output_stream, PublisherType::Hls);
 				if (hls_stream == nullptr)
 				{
 					throw http::HttpError(http::StatusCode::NotFound, "Could not find HLS output stream: %s", output_stream_name.CStr());
@@ -146,7 +168,7 @@ namespace api
 			}
 			else if (publisher == "llhls")
 			{
-				auto llhls_stream = GetOutputStream<LLHlsStream>(*output_stream_it, PublisherType::LLHls);
+				auto llhls_stream = GetOutputStream<LLHlsStream>(output_stream, PublisherType::LLHls);
 				if (llhls_stream == nullptr)
 				{
 					throw http::HttpError(http::StatusCode::NotFound, "Could not find LLHLS output stream: %s", output_stream_name.CStr());
