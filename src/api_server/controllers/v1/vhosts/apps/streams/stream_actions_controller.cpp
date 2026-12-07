@@ -73,7 +73,8 @@ namespace api
 			{
 				output_stream = *output_stream_it;
 			}
-			else if (stream->GetRepresentationType() == StreamRepresentationType::Relay &&
+			else if (output_streams.empty() &&
+					 stream->GetRepresentationType() == StreamRepresentationType::Relay &&
 					 stream->GetName() == output_stream_name)
 			{
 				// OriginMap and OriginMapStore relays are already publisher-facing
@@ -143,7 +144,8 @@ namespace api
 			{
 				output_stream = *output_stream_it;
 			}
-			else if (stream->GetRepresentationType() == StreamRepresentationType::Relay &&
+			else if (output_streams.empty() &&
+					 stream->GetRepresentationType() == StreamRepresentationType::Relay &&
 					 stream->GetName() == output_stream_name)
 			{
 				output_stream = stream;
