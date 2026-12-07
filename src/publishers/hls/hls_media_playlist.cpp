@@ -178,10 +178,21 @@ HlsMediaPlaylist::Snapshot HlsMediaPlaylist::GetSnapshot(bool rewind) const
 	return snapshot;
 }
 
-ov::String HlsMediaPlaylist::BuildString(bool rewind, std::vector<std::shared_ptr<base::modules::Segment>> *segments) const
+ov::String HlsMediaPlaylist::MakeInitialSegmentString(const std::shared_ptr<base::modules::Segment> &segment) const
+{
+	std::shared_lock<std::shared_mutex> lock(_segments_mutex);
+	return BuildHeaderString(false, true, segment->GetNumber()) + MakeSegmentString(segment);
+}
+
+ov::String HlsMediaPlaylist::MakeEmptyString(uint64_t media_sequence) const
+{
+	std::shared_lock<std::shared_mutex> lock(_segments_mutex);
+	return BuildHeaderString(false, true, media_sequence);
+}
+
+ov::String HlsMediaPlaylist::BuildHeaderString(bool rewind, bool include_media_sequence, uint64_t media_sequence) const
 {
 	ov::String result = "#EXTM3U\n";
-
 	result += ov::String::FormatString("#EXT-X-VERSION:%d\n", 3);
 	if (rewind == true && _config.event_playlist_type == true)
 	{
@@ -189,9 +200,38 @@ ov::String HlsMediaPlaylist::BuildString(bool rewind, std::vector<std::shared_pt
 	}
 	result += ov::String::FormatString("#EXT-X-TARGETDURATION:%zu\n", _config.target_duration);
 
-	if (_segments.empty() == true)
+	if (include_media_sequence == false)
 	{
 		return result;
+	}
+
+	result += ov::String::FormatString("#EXT-X-MEDIA-SEQUENCE:%" PRIu64 "\n", media_sequence);
+
+	// EXT-X-DISCONTINUITY-SEQUENCE counts the discontinuities that precede the first
+	// listed segment: those that scrolled out entirely plus those still retained but
+	// ahead of the playlist window. The per-segment EXT-X-DISCONTINUITY tags (emitted
+	// by MakeSegmentString) cover the rest.
+	if (_total_discontinuity_count > 0)
+	{
+		int64_t discontinuity_sequence = _removed_discontinuity_count;
+		for (auto it = _segments.begin(); it != _segments.end() && it->first < media_sequence; ++it)
+		{
+			if (it->second->IsDiscontinuityPoint() == true)
+			{
+				discontinuity_sequence++;
+			}
+		}
+		result += ov::String::FormatString("#EXT-X-DISCONTINUITY-SEQUENCE:%" PRId64 "\n", discontinuity_sequence);
+	}
+
+	return result;
+}
+
+ov::String HlsMediaPlaylist::BuildString(bool rewind, std::vector<std::shared_ptr<base::modules::Segment>> *segments) const
+{
+	if (_segments.empty() == true)
+	{
+		return BuildHeaderString(rewind, false, 0);
 	}
 
 	std::shared_ptr<base::modules::Segment> first_segment = _segments.begin()->second;
@@ -205,30 +245,13 @@ ov::String HlsMediaPlaylist::BuildString(bool rewind, std::vector<std::shared_pt
 		if (it == _segments.end())
 		{
 			logte("Failed to find the first segment number %" PRIu64 "\n", last_segment_number - shift_count);
-			return result;
+			return BuildHeaderString(rewind, false, 0);
 		}
 
 		first_segment = it->second;
 	}
 
-	result += ov::String::FormatString("#EXT-X-MEDIA-SEQUENCE:%" PRIu64 "\n", first_segment->GetNumber());
-
-	// EXT-X-DISCONTINUITY-SEQUENCE counts the discontinuities that precede the first
-	// listed segment: those that scrolled out entirely plus those still retained but
-	// ahead of the playlist window. The per-segment EXT-X-DISCONTINUITY tags (emitted
-	// by MakeSegmentString) cover the rest.
-	if (_total_discontinuity_count > 0)
-	{
-		int64_t discontinuity_sequence = _removed_discontinuity_count;
-		for (auto it = _segments.begin(); it != _segments.end() && it->first < first_segment->GetNumber(); ++it)
-		{
-			if (it->second->IsDiscontinuityPoint() == true)
-			{
-				discontinuity_sequence++;
-			}
-		}
-		result += ov::String::FormatString("#EXT-X-DISCONTINUITY-SEQUENCE:%" PRId64 "\n", discontinuity_sequence);
-	}
+	ov::String result = BuildHeaderString(rewind, true, first_segment->GetNumber());
 
 	for (auto it = _segments.find(first_segment->GetNumber()); it != _segments.end(); it++)
 	{

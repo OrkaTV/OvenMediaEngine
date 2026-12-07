@@ -1582,7 +1582,6 @@ void HlsStream::DumpSegmentOfAllItems(const ov::String &packager_id, const uint3
 
 bool HlsStream::DumpSegment(const std::shared_ptr<mdl::Dump> &dump, const ov::String &packager_id, const uint32_t &segment_number)
 {
-	// Write segment data
 	auto storage = GetStorage(packager_id);  // packager_id is variant_name
 	if (!storage)
 	{
@@ -1600,29 +1599,12 @@ bool HlsStream::DumpSegment(const std::shared_ptr<mdl::Dump> &dump, const ov::St
 		return false;
 	}
 
-	auto segment_data = segment->GetData();
-	if (!segment_data)
-	{
-		logte("HlsStream(%s/%s) - Could not get segment data for dumping variant %s, segment %u",
-			  GetApplication()->GetVHostAppName().CStr(), GetName().CStr(),
-			  packager_id.CStr(), segment_number);
-		return false;
-	}
-
-	auto segment_filename = GetSegmentName(packager_id, segment_number);
-	if (!DumpData(dump, segment_filename, segment_data, false))
-	{
-		logte("HlsStream(%s/%s) - Dump '%s' failed to dump segment: %s",
-			  GetApplication()->GetVHostAppName().CStr(), GetName().CStr(), dump->GetId().CStr(), segment_filename.CStr());
-		return false;
-	}
-
 	// Keep a dump-specific VOD playlist. The live playlist only retains its configured
 	// window, so rewriting playlist->ToString(false) would discard older dumped segments.
 	// Mountpoint for S3 cannot append to general-purpose buckets, but it can replace an
 	// object with one sequential write when mounted with --allow-overwrite.
-	// Configured HLS dumps start with the stream, so the first callback contains segment 0.
-	// API-started dumps seed this state atomically from the current live playlist window.
+	// API-started dumps either seed this state from the current live playlist window or
+	// record its last segment as a cutoff so a resumed interval starts with the next one.
 	auto playlist = GetMediaPlaylist(packager_id);
 	if (!playlist)
 	{
@@ -1641,9 +1623,31 @@ bool HlsStream::DumpSegment(const std::shared_ptr<mdl::Dump> &dump, const ov::St
 		{
 			return true;
 		}
+
+		auto segment_data = segment->GetData();
+		if (!segment_data)
+		{
+			logte("HlsStream(%s/%s) - Could not get segment data for dumping variant %s, segment %u",
+				  GetApplication()->GetVHostAppName().CStr(), GetName().CStr(),
+				  packager_id.CStr(), segment_number);
+			return false;
+		}
+
+		auto segment_filename = GetSegmentName(packager_id, segment_number);
+		if (!DumpData(dump, segment_filename, segment_data, false))
+		{
+			logte("HlsStream(%s/%s) - Dump '%s' failed to dump segment: %s",
+				  GetApplication()->GetVHostAppName().CStr(), GetName().CStr(), dump->GetId().CStr(), segment_filename.CStr());
+			return false;
+		}
+
 		if (inserted)
 		{
 			it->second.text = playlist->ToString(false);
+		}
+		else if (it->second.text.IsEmpty())
+		{
+			it->second.text = playlist->MakeInitialSegmentString(segment);
 		}
 		else
 		{
@@ -1708,6 +1712,24 @@ std::tuple<bool, ov::String> HlsStream::StartDump(const std::shared_ptr<info::Du
 		auto snapshot = playlist->GetSnapshot(false);
 		if (snapshot.segments.empty())
 		{
+			continue;
+		}
+
+		if (info->IsIncludeExistingSegments() == false)
+		{
+			auto empty_playlist = playlist->MakeEmptyString(snapshot.segments.back()->GetNumber() + 1);
+			auto playlist_data = empty_playlist.ToData(false);
+			if (playlist_data == nullptr || DumpData(dump, playlist->GetPlaylistFileName(), playlist_data, false) == false)
+			{
+				return {false, ov::String::FormatString("Could not initialize media playlist for variant %s", packager_id.CStr())};
+			}
+
+			seeded_playlists.emplace(
+				packager_id,
+				DumpMediaPlaylist{
+					playlist->GetPlaylistFileName(),
+					std::move(empty_playlist),
+					static_cast<int64_t>(snapshot.segments.back()->GetNumber())});
 			continue;
 		}
 

@@ -116,6 +116,16 @@ namespace info
 			return _playlists;
 		}
 
+		void SetIncludeExistingSegments(bool include_existing_segments)
+		{
+			_include_existing_segments = include_existing_segments;
+		}
+
+		bool IsIncludeExistingSegments() const
+		{
+			return _include_existing_segments;
+		}
+
 		
 	protected:
 		ov::String _id;
@@ -132,5 +142,6 @@ namespace info
 		ov::String _info_file_name;
 
 		std::vector<ov::String> _playlists;
+		bool _include_existing_segments = true;
 	};
 }
