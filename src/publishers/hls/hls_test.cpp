@@ -189,6 +189,21 @@ TEST(HlsMediaPlaylist, InitialSegmentStringExcludesRetainedSegments)
 	EXPECT_NE(initial.IndexOf("seg_8.ts"), -1);
 }
 
+TEST(HlsMediaPlaylist, EmptyStringIsValidUntilTheFirstNewSegment)
+{
+	HlsMediaPlaylist playlist("video", "video.m3u8", {});
+	playlist.SetWallclockOffset(0);
+	playlist.OnSegmentCreated(MakeSegment(7, 0, 1000.0, 1, false, "avc1.640028"));
+
+	auto empty = playlist.MakeEmptyString(8);
+
+	EXPECT_NE(empty.IndexOf("#EXTM3U\n"), -1);
+	EXPECT_NE(empty.IndexOf("#EXT-X-TARGETDURATION:"), -1);
+	EXPECT_NE(empty.IndexOf("#EXT-X-MEDIA-SEQUENCE:8"), -1);
+	EXPECT_EQ(empty.IndexOf("seg_7.ts"), -1);
+	EXPECT_EQ(empty.IndexOf("#EXTINF:"), -1);
+}
+
 // ---------------------------------------------------------------------------
 // mpegts::Packetizer - the PMT version bumps and the PSI is re-broadcast only
 // when the elementary stream type (codec) changes.

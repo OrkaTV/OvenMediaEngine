@@ -1582,7 +1582,6 @@ void HlsStream::DumpSegmentOfAllItems(const ov::String &packager_id, const uint3
 
 bool HlsStream::DumpSegment(const std::shared_ptr<mdl::Dump> &dump, const ov::String &packager_id, const uint32_t &segment_number)
 {
-	// Write segment data
 	auto storage = GetStorage(packager_id);  // packager_id is variant_name
 	if (!storage)
 	{
@@ -1597,23 +1596,6 @@ bool HlsStream::DumpSegment(const std::shared_ptr<mdl::Dump> &dump, const ov::St
 		logte("HlsStream(%s/%s) - Could not get segment for dumping variant %s, segment %u",
 			  GetApplication()->GetVHostAppName().CStr(), GetName().CStr(),
 			  packager_id.CStr(), segment_number);
-		return false;
-	}
-
-	auto segment_data = segment->GetData();
-	if (!segment_data)
-	{
-		logte("HlsStream(%s/%s) - Could not get segment data for dumping variant %s, segment %u",
-			  GetApplication()->GetVHostAppName().CStr(), GetName().CStr(),
-			  packager_id.CStr(), segment_number);
-		return false;
-	}
-
-	auto segment_filename = GetSegmentName(packager_id, segment_number);
-	if (!DumpData(dump, segment_filename, segment_data, false))
-	{
-		logte("HlsStream(%s/%s) - Dump '%s' failed to dump segment: %s",
-			  GetApplication()->GetVHostAppName().CStr(), GetName().CStr(), dump->GetId().CStr(), segment_filename.CStr());
 		return false;
 	}
 
@@ -1641,6 +1623,24 @@ bool HlsStream::DumpSegment(const std::shared_ptr<mdl::Dump> &dump, const ov::St
 		{
 			return true;
 		}
+
+		auto segment_data = segment->GetData();
+		if (!segment_data)
+		{
+			logte("HlsStream(%s/%s) - Could not get segment data for dumping variant %s, segment %u",
+				  GetApplication()->GetVHostAppName().CStr(), GetName().CStr(),
+				  packager_id.CStr(), segment_number);
+			return false;
+		}
+
+		auto segment_filename = GetSegmentName(packager_id, segment_number);
+		if (!DumpData(dump, segment_filename, segment_data, false))
+		{
+			logte("HlsStream(%s/%s) - Dump '%s' failed to dump segment: %s",
+				  GetApplication()->GetVHostAppName().CStr(), GetName().CStr(), dump->GetId().CStr(), segment_filename.CStr());
+			return false;
+		}
+
 		if (inserted)
 		{
 			it->second.text = playlist->ToString(false);
@@ -1721,7 +1721,7 @@ std::tuple<bool, ov::String> HlsStream::StartDump(const std::shared_ptr<info::Du
 				packager_id,
 				DumpMediaPlaylist{
 					playlist->GetPlaylistFileName(),
-					ov::String(),
+					playlist->MakeEmptyString(snapshot.segments.back()->GetNumber() + 1),
 					static_cast<int64_t>(snapshot.segments.back()->GetNumber())});
 			continue;
 		}
