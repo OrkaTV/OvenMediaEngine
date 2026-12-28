@@ -23,6 +23,29 @@
 #include "hls_session.h"
 #include "hls_private.h"
 
+#include <chrono>
+#include <thread>
+
+namespace
+{
+	// A reader holding the file open makes Mountpoint for S3 refuse the overwrite.
+	// Readers are short-lived, and no later segment will repair a final write.
+	template <typename Write>
+	bool RetryDumpWrite(const Write &write)
+	{
+		constexpr int kAttempts = 10;
+		for (int attempt = 1; attempt < kAttempts; attempt++)
+		{
+			if (write())
+			{
+				return true;
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(200));
+		}
+		return write();
+	}
+}  // namespace
+
 /*
 
 [Legacy HLS (Version 3) URLs]
@@ -1662,11 +1685,13 @@ bool HlsStream::DumpSegment(const std::shared_ptr<mdl::Dump> &dump, const ov::St
 				  GetApplication()->GetVHostAppName().CStr(), GetName().CStr(), packager_id.CStr());
 			return false;
 		}
+		// Not fatal: Mountpoint refuses to overwrite a file while anything on the host
+		// is reading it. The accumulated text is rewritten in full with the next
+		// segment, or by FinalizeDump, so nothing is lost by carrying on.
 		if (DumpData(dump, it->second.file_name, playlist_data, false) == false)
 		{
-			logte("HlsStream(%s/%s) - Dump '%s' failed to rewrite media playlist: %s",
+			logtw("HlsStream(%s/%s) - Dump '%s' could not rewrite media playlist, will retry with the next segment: %s",
 				  GetApplication()->GetVHostAppName().CStr(), GetName().CStr(), dump->GetId().CStr(), it->second.file_name.CStr());
-			return false;
 		}
 	}
 
@@ -1853,7 +1878,8 @@ bool HlsStream::FinalizeDump(const std::shared_ptr<mdl::Dump> &dump)
 			{
 				auto &playlist = entry.second;
 				playlist.text += "#EXT-X-ENDLIST\n";
-				if (!DumpData(dump, playlist.file_name, playlist.text.ToData(false), false))
+				auto playlist_data = playlist.text.ToData(false);
+				if (!RetryDumpWrite([&]() { return DumpData(dump, playlist.file_name, playlist_data, false); }))
 				{
 					logte("HlsStream(%s/%s) - Dump '%s' failed to finalize media playlist: %s",
 						  GetApplication()->GetVHostAppName().CStr(), GetName().CStr(), dump->GetId().CStr(), playlist.file_name.CStr());
@@ -1865,7 +1891,7 @@ bool HlsStream::FinalizeDump(const std::shared_ptr<mdl::Dump> &dump)
 	}
 
 	// Dump final master playlists
-	result = DumpMasterPlaylist(dump) && result;
+	result = RetryDumpWrite([&]() { return DumpMasterPlaylist(dump); }) && result;
 
 	result = dump->CompleteDump() && result;
 	return result;
