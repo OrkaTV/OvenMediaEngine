@@ -332,6 +332,12 @@ bool HlsMediaPlaylist::GetResolution(uint32_t &width, uint32_t &height) const
 	return true;
 }
 
+cmn::MediaCodecId HlsMediaPlaylist::GetVideoCodecId() const
+{
+	std::shared_lock<std::shared_mutex> lock(_tracks_mutex);
+	return (_first_video_track == nullptr) ? cmn::MediaCodecId::None : _first_video_track->GetCodecId();
+}
+
 ov::String HlsMediaPlaylist::GetResolutionString() const
 {
 	std::shared_lock<std::shared_mutex> lock(_tracks_mutex);

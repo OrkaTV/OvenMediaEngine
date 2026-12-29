@@ -42,8 +42,15 @@ uint32_t HlsMasterPlaylist::GetMinBandwidth(const std::shared_ptr<HlsMediaPlayli
 		return 0;
 	}
 
-	auto tier = _config.min_bandwidth_tiers.upper_bound(std::min(width, height));
-	return (tier == _config.min_bandwidth_tiers.begin()) ? 0 : std::prev(tier)->second;
+	auto codec_tiers = _config.min_bandwidth_tiers.find(media_playlist->GetVideoCodecId());
+	if (codec_tiers == _config.min_bandwidth_tiers.end())
+	{
+		return 0;
+	}
+
+	const auto &tiers = codec_tiers->second;
+	auto tier = tiers.upper_bound(std::min(width, height));
+	return (tier == tiers.begin()) ? 0 : std::prev(tier)->second;
 }
 
 ov::String HlsMasterPlaylist::ToString(bool rewind) const
