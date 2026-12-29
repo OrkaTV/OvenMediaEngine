@@ -19,6 +19,8 @@ public:
 	{
 		uint8_t version = 3;
 		bool enable_closed_captions = false;
+		// Minimum advertised bandwidth per video codec, keyed by the shorter side of the picture
+		std::map<cmn::MediaCodecId, std::map<uint32_t, uint32_t>> min_bandwidth_tiers;
 	};
 
 	HlsMasterPlaylist(const ov::String &playlist_file_name, const Config &config);
@@ -33,6 +35,8 @@ public:
 	ov::String ToString(bool rewind) const;
 
 private:
+	uint32_t GetMinBandwidth(const std::shared_ptr<HlsMediaPlaylist> &media_playlist) const;
+
 	ov::String _playlist_file_name;
 	Config _config;
 

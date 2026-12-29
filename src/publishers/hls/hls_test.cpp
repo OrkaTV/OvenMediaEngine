@@ -138,6 +138,40 @@ TEST(HlsMasterPlaylist, OmitsClosedCaptionsByDefault)
 	EXPECT_EQ(playlist.IndexOf("TYPE=CLOSED-CAPTIONS"), -1);
 }
 
+TEST(HlsMasterPlaylist, RaisesBandwidthToTheMinimumForThePictureSize)
+{
+	HlsMasterPlaylist::Config config;
+	config.min_bandwidth_tiers[cmn::MediaCodecId::H264] = {{540, 250000}, {720, 500000}, {1080, 1000000}};
+	config.min_bandwidth_tiers[cmn::MediaCodecId::H265] = {{1080, 700000}};
+
+	auto advertised = [&config](int width, int height, int bitrate, cmn::MediaCodecId codec = cmn::MediaCodecId::H264) {
+		HlsMasterPlaylist master("master.m3u8", config);
+		HlsMediaPlaylist::HlsMediaPlaylistConfig media_config;
+		auto media = std::make_shared<HlsMediaPlaylist>("video", "video.m3u8", media_config);
+		media->SetWallclockOffset(0);
+		auto track = MakeTrack(1, cmn::MediaType::Video, codec, 1);
+		track->SetResolution(width, height);
+		track->SetFrameRateByConfig(30.0);
+		track->SetBitrateByConfig(bitrate);
+		media->AddMediaTrackInfo(track);
+		media->OnSegmentCreated(MakeSegment(1, 0, 2000.0, 1, false, "avc1.640028"));
+		master.AddMediaPlaylist(media);
+		return master.ToString(false);
+	};
+
+	// No bitrate has been measured, so BANDWIDTH is the minimum on its own
+	EXPECT_NE(advertised(1920, 1080, 300000).IndexOf("BANDWIDTH=1000000,AVERAGE-BANDWIDTH=1000000,"), -1);
+	// Each codec has its own minimums, and a codec without any has none
+	EXPECT_NE(advertised(1920, 1080, 300000, cmn::MediaCodecId::H265).IndexOf("BANDWIDTH=700000,AVERAGE-BANDWIDTH=700000,"), -1);
+	EXPECT_NE(advertised(1280, 720, 100000, cmn::MediaCodecId::H265).IndexOf("BANDWIDTH=0,AVERAGE-BANDWIDTH=100000,"), -1);
+	// Vertical video is sized by its shorter side
+	EXPECT_NE(advertised(720, 1280, 300000).IndexOf("BANDWIDTH=500000,AVERAGE-BANDWIDTH=500000,"), -1);
+	// Below the smallest tier there is no minimum
+	EXPECT_NE(advertised(640, 360, 100000).IndexOf("BANDWIDTH=0,AVERAGE-BANDWIDTH=100000,"), -1);
+	// A higher real bitrate is left alone
+	EXPECT_NE(advertised(1920, 1080, 5000000).IndexOf("AVERAGE-BANDWIDTH=5000000,"), -1);
+}
+
 TEST(HlsMediaPlaylist, SnapshotMatchesTheLivePlaylistWindow)
 {
 	HlsMediaPlaylist::HlsMediaPlaylistConfig config;

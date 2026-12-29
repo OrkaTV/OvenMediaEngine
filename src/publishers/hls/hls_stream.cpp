@@ -1067,6 +1067,20 @@ bool HlsStream::CreatePackagers()
 
 		HlsMasterPlaylist::Config master_playlist_config;
 		master_playlist_config.enable_closed_captions = _ts_config.IsClosedCaptionsEnabled();
+		for (const auto &tier : _ts_config.GetMinBandwidth().GetTiers())
+		{
+			const auto codec = cmn::GetCodecIdByName(tier.GetCodec());
+			if (IsSupportedCodec(codec) == false)
+			{
+				logtw("HlsStream(%s/%s) - Ignoring MinBandwidth tier for unsupported codec(%s)", GetApplication()->GetVHostAppName().CStr(), GetName().CStr(), tier.GetCodec().CStr());
+				continue;
+			}
+
+			if (tier.GetHeight() > 0 && tier.GetBitrate() > 0)
+			{
+				master_playlist_config.min_bandwidth_tiers[codec][tier.GetHeight()] = tier.GetBitrate();
+			}
+		}
 
 		auto master_playlist = std::make_shared<HlsMasterPlaylist>(playlist->GetFileName(), master_playlist_config);
 		master_playlist->SetDefaultOption(_default_option_rewind);

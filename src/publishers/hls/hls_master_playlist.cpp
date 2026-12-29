@@ -33,6 +33,26 @@ void HlsMasterPlaylist::AddVttPlaylist(const std::shared_ptr<HlsMediaPlaylist> &
 	_vtt_playlists.emplace_back(vtt_playlist);
 }
 
+uint32_t HlsMasterPlaylist::GetMinBandwidth(const std::shared_ptr<HlsMediaPlaylist> &media_playlist) const
+{
+	uint32_t width = 0;
+	uint32_t height = 0;
+	if (media_playlist->GetResolution(width, height) == false)
+	{
+		return 0;
+	}
+
+	auto codec_tiers = _config.min_bandwidth_tiers.find(media_playlist->GetVideoCodecId());
+	if (codec_tiers == _config.min_bandwidth_tiers.end())
+	{
+		return 0;
+	}
+
+	const auto &tiers = codec_tiers->second;
+	auto tier = tiers.upper_bound(std::min(width, height));
+	return (tier == tiers.begin()) ? 0 : std::prev(tier)->second;
+}
+
 ov::String HlsMasterPlaylist::ToString(bool rewind) const
 {
 	std::vector<std::shared_ptr<HlsMediaPlaylist>> media_playlists;
@@ -93,9 +113,10 @@ ov::String HlsMasterPlaylist::ToString(bool rewind) const
 
 		if (media_playlist->HasVideo())
 		{
+			const auto min_bandwidth = GetMinBandwidth(media_playlist);
 			result += ov::String::FormatString("#EXT-X-STREAM-INF:BANDWIDTH=%d,AVERAGE-BANDWIDTH=%d,RESOLUTION=%s,FRAME-RATE=%.3f,CODECS=\"%s\"",
-											media_playlist->GetBitrates(),
-											media_playlist->GetAverageBitrate(),
+											std::max(media_playlist->GetBitrates(), min_bandwidth),
+											std::max(media_playlist->GetAverageBitrate(), min_bandwidth),
 											media_playlist->GetResolutionString().CStr(),
 											media_playlist->GetFramerate(),	
 											media_playlist->GetCodecsString().CStr());

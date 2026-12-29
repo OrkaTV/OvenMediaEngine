@@ -63,6 +63,7 @@ public:
 	uint32_t GetBitrates() const;
 	uint32_t GetAverageBitrate() const;
 	bool GetResolution(uint32_t &width, uint32_t &height) const;
+	cmn::MediaCodecId GetVideoCodecId() const;
 	// <width>x<height>
 	ov::String GetResolutionString() const;
 	double GetFramerate() const;
